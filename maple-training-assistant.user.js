@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         楓葉練功分析助手
 // @namespace    local.maple.training
-// @version      1.7.1.1
+// @version      1.8.0
 // @description  Adaptive training recommendation and persistent combat analytics
 // @match        https://play.szg08.com/game/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.7.1.1';
+    const VERSION = '1.8.0';
     const SAMPLE_MS = 60000;
     const HOUR_MS = 3600000;
     const DB_NAME = 'maple-training-history';
@@ -106,7 +106,9 @@
 
     function defaultSettings(c) {
         const job = String(c?.job ?? '').toLowerCase();
-        return { ...DEFAULT_SETTINGS, attackType: /mage|magician|wizard|cleric|priest|bishop|sorcerer|法師|僧侶|祭司|主教/.test(job) ? 1 : 0 };
+        const magicJob = /mage|magician|wizard|cleric|priest|bishop|sorcerer|法師|僧侶|祭司|主教/.test(job) ||
+            job === 'ice' || positive(c?.skills?.mage_attack);
+        return { ...DEFAULT_SETTINGS, attackType: magicJob ? 1 : 0 };
     }
 
     function settingsKey(id) {
@@ -238,7 +240,8 @@
             attackMin: abilities.attackMin ?? null,
             attackMax: abilities.attackMax ?? null,
             accuracy: abilities.accuracy ?? null,
-            magicAttack: abilities.magicAttack ?? null,
+            magicAttack: settings.attackType === 1 || defaultSettings(c).attackType === 1
+                ? magicAttack(c) : abilities.magicAttack ?? null,
             attackInterval: c.attackInterval ?? null,
             stats: c.stats ?? null,
             attackSkill: c.attackSkill ?? null,
@@ -262,7 +265,16 @@
             String(id ?? '—');
     }
 
+    function magicAttack(c) {
+        const value = c?.abilities?.magic ?? c?.abilities?.magicAttack;
+        return positive(value) ? value : null;
+    }
+
     function averageAttack(c) {
+        if (settings.attackType === 1) {
+            return magicAttack(c);
+        }
+
         const min = c?.abilities?.attackMin;
         const max = c?.abilities?.attackMax;
 
@@ -900,18 +912,27 @@
             );
     }
 
+    function recordAttackType(record) {
+        if (record.attackType === 0 || record.attackType === 1) return record.attackType;
+        const mode = record.prediction?.modelParams?.attackType;
+        if (mode === 0 || mode === 1) return mode;
+        return defaultSettings(parseSignature(record)).attackType;
+    }
+
     function currentHistory(c) {
-        if (!c) {
-            return [];
-        }
-
+        if (!c) return [];
         const signature = characterSignature(c);
-
-        return characterRecords(characterId(c)).filter(
-            record =>
-                record.signature === signature &&
-                usableRecord(record)
-        );
+        const legacySignature = JSON.parse(signature);
+        legacySignature.magicAttack = null;
+        const legacyKey = JSON.stringify(stableValue(legacySignature));
+        return characterRecords(characterId(c)).filter(record => {
+            if (!usableRecord(record) || recordAttackType(record) !== settings.attackType) return false;
+            if (record.signature === signature) return true;
+            const old = parseSignature(record);
+            // Legacy measurements remain visible, but unknown magic cannot train the model.
+            return settings.attackType === 1 && old && old.magicAttack == null &&
+                JSON.stringify(stableValue(old)) === legacyKey;
+        });
     }
 
     function comparableHistory(c) {
@@ -924,7 +945,7 @@
         );
 
         const related = characterRecords(characterId(c)).filter(record => {
-            if (!usableRecord(record)) {
+            if (!usableRecord(record) || recordAttackType(record) !== settings.attackType) {
                 return false;
             }
 
@@ -957,16 +978,17 @@
                 return false;
             }
 
-            const oldAttack =
-                (Number(old.attackMin) +
-                 Number(old.attackMax)) / 2;
+            const oldAttack = settings.attackType === 1
+                ? (positive(old.magicAttack) ? old.magicAttack : null)
+                : (Number(old.attackMin) + Number(old.attackMax)) / 2;
 
             if (!positive(oldAttack)) {
                 return false;
             }
 
-            const attackRatio =
-                averageAttack(c) / oldAttack;
+            const currentAttack = averageAttack(c);
+            if (!positive(currentAttack)) return false;
+            const attackRatio = currentAttack / oldAttack;
 
             if (
                 attackRatio < 0.8 ||
@@ -1016,7 +1038,7 @@
                 attackMin: old.attackMin,
                 attackMax: old.attackMax,
                 accuracy: old.accuracy,
-                magicAttack: old.magicAttack
+                magicAttack: positive(old.magicAttack) ? old.magicAttack : null
             }
         };
     }
@@ -1091,10 +1113,17 @@
 
     function fitCombatModel(c) {
         const baseAttack = averageAttack(c);
+        const missingMagicRecords = settings.attackType === 1
+            ? currentHistory(c).filter(record => !positive(parseSignature(record)?.magicAttack)).length
+            : 0;
+        const inputStatus = !settings.autoCalibration ? 'manual' : settings.attackType !== 1 ? 'physical'
+            : positive(baseAttack) ? 'magic-provisional' : 'missing-magic';
 
         const fallback = {
+            missingMagicRecords,
+            inputStatus,
             damage: settings.autoCalibration
-                ? baseAttack * 2
+                ? (positive(baseAttack) ? baseAttack * 2 : null)
                 : settings.damage,
 
             effectiveTargets:
@@ -1112,7 +1141,7 @@
             calibrationMode: '無'
         };
 
-        if (!settings.autoCalibration) {
+        if (!settings.autoCalibration || !positive(baseAttack)) {
             return fallback;
         }
 
@@ -1252,6 +1281,8 @@
         );
 
         return {
+            missingMagicRecords,
+            inputStatus,
             damage:
                 baseAttack * best.damageFactor,
 
@@ -1322,6 +1353,14 @@
         return Math.exp(-0.5 * Math.abs(Number(old.lv) - Number(current.lv))
             - 4 * Math.abs(Math.log(averageAttack(old) / averageAttack(current)))
             - 4 * Math.abs(Math.log(old.attackInterval / current.attackInterval)));
+    }
+
+    function forecastRates(analysis, c) {
+        const current = analysis?.recommendations.find(item => String(item.id) === String(c?.map));
+        return {
+            raw: current?.prediction.expPerHour ?? null,
+            corrected: current?.adjusted ?? null
+        };
     }
 
     function localCorrection(descriptor, evidence, metric) {
@@ -1542,11 +1581,13 @@
         return {
             key: JSON.stringify([
                 signature,
+                settings.attackType,
                 c.map,
                 report.startedAt ?? null
             ]),
 
             signature,
+            attackType: settings.attackType,
             characterId: c.id ?? c.name ?? null,
             job: c.job ?? null,
             level: c.lv ?? null,
@@ -1567,6 +1608,8 @@
 
             accuracy:
                 c.abilities?.accuracy ?? null,
+
+            magicAttack: magicAttack(c),
 
             attackInterval:
                 c.attackInterval ?? null,
@@ -1642,7 +1685,9 @@
                         settings.expMultiplier,
 
                     attackType:
-                        settings.attackType
+                        settings.attackType,
+                    magicAttack: magicAttack(c),
+                    inputStatus: analysis.model.inputStatus
                 }
             };
         } catch {
@@ -1775,6 +1820,8 @@
             attackMin: current.attackMin,
             attackMax: current.attackMax,
             accuracy: current.accuracy,
+            attackType: current.attackType,
+            magicAttack: current.magicAttack,
             attackInterval: current.attackInterval,
 
             startedAt: sampleStart.capturedAt,
@@ -1916,10 +1963,335 @@
         }
     }
 
+    const MARKET_CACHE_KEY = 'maple-market-cache-v1';
+    const MARKET_RATE_KEY = 'maple-market-rate-v1';
+    const MARKET_QUERY_COOLDOWN_MS = 10000;
+    const marketSyncState = new Map();
+    let marketSyncSequence = 0;
+    const MARKET_SYNC_FIELDS = ['combatCursor', 'viewCache', 'acceptViewDelta',
+        'viewAlbum', 'viewTrade', 'viewGacha', 'viewLeanEnemies'];
+    const marketPending = new Map();
+    const marketTooltipState = new WeakMap();
+    let marketObserver = null;
+    let marketCache = {};
+    try { marketCache = JSON.parse(localStorage.getItem(MARKET_CACHE_KEY) || '{}'); } catch {}
+    if (!marketCache || typeof marketCache !== 'object' || Array.isArray(marketCache)) marketCache = {};
+
+    function marketSummary(products, itemId) {
+        const seen = new Set();
+        const prices = [];
+        for (const product of products) {
+            const matches = typeof itemId === 'string'
+                ? product?.kind === 'item' && product.key === itemId
+                : product?.gear?.itemId === itemId;
+            if (!product?.id || seen.has(product.id) ||
+                !matches || !positive(product.price)) continue;
+            seen.add(product.id);
+            prices.push(product.price);
+        }
+        prices.sort((a, b) => a - b);
+        const middle = Math.floor(prices.length / 2);
+        return { count: prices.length, minimum: prices[0] ?? null,
+            median: prices.length ? (prices[middle] + prices[Math.floor((prices.length - 1) / 2)]) / 2 : null };
+    }
+
+    function captureMarketRequest(body, sequence = ++marketSyncSequence) {
+        try {
+            const value = typeof body === 'string' ? JSON.parse(body) : null;
+            if (value?.type !== 'sync' || typeof value.characterId !== 'string' || !value.characterId) return;
+            const previous = marketSyncState.get(value.characterId);
+            if (previous && sequence <= previous.sequence) return;
+            const current = { ...previous, sequence };
+            for (const key of MARKET_SYNC_FIELDS) {
+                if (Object.prototype.hasOwnProperty.call(value, key)) current[key] = value[key];
+            }
+            marketSyncState.set(value.characterId, current);
+        } catch {}
+    }
+
+    function marketRequestBody(id, name, page) {
+        if (typeof name !== 'string' || !name.trim() || !Number.isInteger(page) || page < 0 || page >= 3) {
+            throw new Error('查價條件無效，請重新開啟物品視窗。');
+        }
+        const state = marketSyncState.get(id);
+        const cursor = state?.combatCursor;
+        const cache = state?.viewCache;
+        const isRecord = value => value && typeof value === 'object' && !Array.isArray(value);
+        if (!cursor || typeof cursor.instanceId !== 'string' || !cursor.instanceId ||
+            typeof cursor.epoch !== 'string' || !cursor.epoch ||
+            !Number.isSafeInteger(cursor.order) || cursor.order < 0 ||
+            cache?.characterId !== id || !isRecord(cache.parts) || !isRecord(cache.logs)) {
+            throw new Error('尚未取得目前角色完整的同步資料，請等待遊戲正常同步後再試。');
+        }
+        const dynamic = { combatCursor: cursor, viewCache: cache };
+        for (const key of MARKET_SYNC_FIELDS.slice(2)) {
+            if (state[key] !== undefined && state[key] !== 0 && state[key] !== 1) {
+                throw new Error('同步資料格式不符，請等待遊戲正常同步後再試。');
+            }
+            dynamic[key] = state[key] ?? 1;
+        }
+        return { ...JSON.parse(JSON.stringify(dynamic)), type: 'sync', characterId: id,
+            marketOnly: true, marketStallOnly: false, tradeOnly: false, includeMarket: true,
+            includeSocial: false, pokerOnly: false, marketLight: true,
+            includeBossRespawns: false, includeLeisure: false, marketQuery: name,
+            marketPage: page, marketStall: '', marketCategory: 'all', marketFilters: null, marketMode: 'search' };
+    }
+
+    function marketCacheRead(key) {
+        const entry = marketCache[key];
+        if (!entry || !finite(entry.time) || !entry.value || !finite(entry.value.count)) return null;
+        const age = Date.now() - entry.time;
+        return { ...entry, fresh: age >= 0 && age < (entry.value.count ? 300000 : 60000) };
+    }
+
+    function marketCacheWrite(key, value) {
+        marketCache[key] = { time: Date.now(), value };
+        const keys = Object.keys(marketCache).sort((a, b) => marketCache[b].time - marketCache[a].time);
+        for (const old of keys.slice(200)) delete marketCache[old];
+        try { localStorage.setItem(MARKET_CACHE_KEY, JSON.stringify(marketCache)); } catch {}
+    }
+
+    function marketRateDelay(state, now, includeQueryCooldown = true) {
+        const times = (Array.isArray(state.times) ? state.times : [])
+            .filter(time => finite(time) && time > now - 60000).sort((a, b) => a - b);
+        return Math.max(0, (state.blockedUntil || 0) - now,
+            includeQueryCooldown ? (state.queryReadyAt || 0) - now : 0,
+            times.length >= 20 ? times[times.length - 20] + 60000 - now : 0);
+    }
+
+    function readMarketRate() {
+        return JSON.parse(localStorage.getItem(MARKET_RATE_KEY) || '{"times":[]}');
+    }
+
+    async function queryMarket(id, itemId, name) {
+        if (typeof originalFetch !== 'function') throw new Error('此瀏覽器無法發送市場查詢。');
+        if (!navigator.locks?.request) throw new Error('此瀏覽器不支援跨分頁查詢鎖。');
+        const key = `${id}:${itemId}:all`;
+        const cached = marketCacheRead(key);
+        if (cached?.fresh) return cached;
+        marketRequestBody(id, name, 0);
+        if (marketPending.has(key)) return marketPending.get(key);
+        const promise = navigator.locks.request('maple-market-query-v1', async () => {
+            try {
+                const stored = JSON.parse(localStorage.getItem(MARKET_CACHE_KEY) || '{}');
+                if (stored?.[key]) marketCache[key] = stored[key];
+            } catch {}
+            const shared = marketCacheRead(key);
+            if (shared?.fresh) return shared;
+            const products = [];
+            let partial = false;
+            let sent = false;
+            try {
+                for (let page = 0; page < 3; page++) {
+                    if (activeCharacterId !== id) throw new Error('角色已切換，請重新查詢。');
+                    const state = readMarketRate();
+                    const delay = marketRateDelay(state, Date.now(), page === 0);
+                    if (delay) {
+                        if (!products.length) throw new Error(`查詢冷卻中，請於 ${Math.ceil(delay / 1000)} 秒後再試。`);
+                        await new Promise(resolve => setTimeout(resolve, delay));
+                    }
+                    if (activeCharacterId !== id) throw new Error('角色已切換，請重新查詢。');
+                    const now = Date.now();
+                    state.times = (state.times || []).filter(time => finite(time) && time > now - 60000);
+                    state.times.push(now);
+                    localStorage.setItem(MARKET_RATE_KEY, JSON.stringify(state));
+                    mountMarketButtons();
+                    const controller = new AbortController();
+                    const timer = setTimeout(() => controller.abort(), 10000);
+                    try {
+                        sent = true;
+                        const response = await Reflect.apply(originalFetch, window, ['/api/game', {
+                            method: 'POST', credentials: 'same-origin',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(marketRequestBody(id, name, page)), signal: controller.signal
+                        }]);
+                        if (!response.ok) {
+                            if (response.status === 401 || response.status === 403) marketSyncState.delete(id);
+                            const retry = response.headers?.get('Retry-After');
+                            const seconds = retry && /^\d+$/.test(retry) ? Number(retry) : 0;
+                            const until = seconds ? Date.now() + seconds * 1000 : Date.parse(retry || '');
+                            state.blockedUntil = Math.max(Date.now() + 60000, finite(until) ? until : 0);
+                            localStorage.setItem(MARKET_RATE_KEY, JSON.stringify(state));
+                            throw new Error(`市場查詢失敗（${response.status}），已暫停額外查詢。`);
+                        }
+                        const data = await response.json();
+                        if (data.characterId !== id || data.market?.characterId !== id ||
+                            data.market.query !== name || data.market.page !== page ||
+                            !Array.isArray(data.market.products)) throw new Error('市場回應不符合查詢，請稍後再試。');
+                        products.push(...data.market.products);
+                        partial = data.market.hasMore === true || data.market.productsHasMore === true;
+                        if (!partial) break;
+                    } catch (error) {
+                        state.blockedUntil = Math.max(state.blockedUntil || 0, Date.now() + 60000);
+                        localStorage.setItem(MARKET_RATE_KEY, JSON.stringify(state));
+                        throw error;
+                    } finally { clearTimeout(timer); }
+                }
+                marketCacheWrite(key, { ...marketSummary(products, itemId), partial });
+                return marketCacheRead(key);
+            } finally {
+                if (sent) {
+                    const state = readMarketRate();
+                    state.queryReadyAt = Math.max(state.queryReadyAt || 0, Date.now() + MARKET_QUERY_COOLDOWN_MS);
+                    localStorage.setItem(MARKET_RATE_KEY, JSON.stringify(state));
+                    mountMarketButtons();
+                }
+            }
+        });
+        marketPending.set(key, promise);
+        try { return await promise; } finally {
+            marketPending.delete(key);
+            mountMarketButtons();
+        }
+    }
+
+    function marketIconsMatch(image, catalogIcon) {
+        if (typeof image !== 'string' || !image || typeof catalogIcon !== 'string' || !catalogIcon) return false;
+        if (image === catalogIcon) return true;
+        try {
+            const actual = new URL(image, location.href);
+            const expected = new URL(catalogIcon, location.href);
+            return ['http:', 'https:'].includes(actual.protocol) &&
+                actual.origin === expected.origin && actual.pathname === expected.pathname;
+        } catch { return false; }
+    }
+
+    function identifyMarketTarget(tooltip) {
+        const gearHeading = tooltip.querySelector('.compact-gear-heading');
+        const itemHeading = tooltip.querySelector('.bag-detail-head');
+        let name;
+        let itemId;
+        let uid;
+        let definition;
+        if (gearHeading) {
+            name = gearHeading.querySelector('.gear-name')?.textContent.trim();
+            const image = gearHeading.querySelector('img')?.getAttribute('src') || '';
+            const matches = Object.values(catalog?.equipment || {}).filter(entry =>
+                entry?.name === name && Number.isSafeInteger(entry.id) && entry.id > 0 &&
+                marketIconsMatch(image, entry.icon));
+            if (matches.length === 1) {
+                definition = matches[0];
+                itemId = definition.id;
+            }
+            uid = tooltip.querySelector('[data-details-key]')?.getAttribute('data-details-key');
+        } else if (itemHeading) {
+            name = itemHeading.querySelector('h2')?.textContent.trim();
+            itemId = tooltip.querySelector('[data-scroll]')?.getAttribute('data-scroll');
+            if (!itemId) {
+                const matches = Object.entries(catalog?.items || {}).filter(([, item]) => item?.name === name);
+                if (matches.length === 1) itemId = matches[0][0];
+            }
+            uid = tooltip.querySelector('[data-inventory-single-lock]')?.getAttribute('data-inventory-single-lock');
+            if (/^i\d+$/.test(itemId || '')) definition = catalog?.items?.[itemId];
+        }
+        return { name, itemId, definition,
+            token: `${activeCharacterId}:${uid}:${itemId}:${name}` };
+    }
+
+    function refreshMarketButton(tooltip) {
+        const state = marketTooltipState.get(tooltip);
+        if (!state) return;
+        const item = identifyMarketTarget(tooltip);
+        if (state.token !== item.token) {
+            if (state.output.textContent) state.output.textContent = '';
+            state.busyToken = null;
+            state.token = item.token;
+        }
+        let disabled = false;
+        let label = '查詢市價';
+        const key = `${activeCharacterId}:${item.itemId}:all`;
+        if (marketCacheRead(key)?.fresh) {
+            label = '查詢市價（快取）';
+        } else if (state.busyToken === item.token || marketPending.size > 0) {
+            disabled = true;
+            label = '查詢中';
+        } else {
+            try {
+                const delay = marketRateDelay(readMarketRate(), Date.now());
+                if (delay > 0) {
+                    disabled = true;
+                    label = `查詢市價（剩餘 ${Math.ceil(delay / 1000)} 秒）`;
+                }
+            } catch {
+                disabled = true;
+                label = '查詢市價（暫時無法查詢）';
+            }
+        }
+        state.button.disabled = disabled;
+        if (state.button.textContent !== label) state.button.textContent = label;
+    }
+
+    function mountMarketButtons() {
+        if (!document.querySelectorAll) return;
+        for (const tooltip of document.querySelectorAll('.classic-gear-tooltip.compact-gear, #dialogBody .bag-detail')) {
+            const actions = tooltip.querySelector('.bag-actions');
+            if (!actions) continue;
+            const token = identifyMarketTarget(tooltip).token;
+            if (actions.querySelector('[data-maple-market-button]')) {
+                refreshMarketButton(tooltip);
+                continue;
+            }
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.dataset.mapleMarketButton = 'true';
+            button.textContent = '查詢市價';
+            const output = document.createElement('p');
+            output.setAttribute('aria-live', 'polite');
+            const uiState = { token, output, button, busyToken: null };
+            marketTooltipState.set(tooltip, uiState);
+            const identify = () => identifyMarketTarget(tooltip);
+            button.addEventListener('click', async event => {
+                event.preventDefault();
+                event.stopPropagation();
+                refreshMarketButton(tooltip);
+                if (button.disabled) return;
+                const item = identify();
+                const id = activeCharacterId;
+                const definition = item.definition;
+                if (!id || !item.name || !definition || definition.name !== item.name) {
+                    output.textContent = '無法確認物品資料，請稍後重新開啟提示框。';
+                    return;
+                }
+                uiState.busyToken = item.token;
+                refreshMarketButton(tooltip);
+                const cached = marketCacheRead(`${id}:${item.itemId}:all`);
+                const display = entry => {
+                    const value = entry.value;
+                    const time = `${new Date(entry.time).toLocaleString('zh-TW')}${entry.fresh ? '' : '（已過期）'}`;
+                    const priceLabel = typeof item.itemId === 'string' ? '最低單價' : '最低';
+                    return value.count ? `${value.partial ? '部分掛單' : '同款掛單'}：${priceLabel} ${fmt(value.minimum)}｜中位數 ${fmt(value.median)} 楓幣（${value.count} 筆）｜${time}` : `目前查無掛單｜${time}`;
+                };
+                output.textContent = cached ? display(cached) + (cached.fresh ? '' : '｜更新中') : '查詢中…';
+                try {
+                    const entry = await queryMarket(id, item.itemId, item.name);
+                    if (tooltip.isConnected && identify().token === item.token) output.textContent = display(entry);
+                } catch (error) {
+                    if (tooltip.isConnected && identify().token === item.token) {
+                        output.textContent = (cached ? display(cached) + '｜' : '') + error.message;
+                    }
+                } finally {
+                    if (uiState.busyToken === item.token) uiState.busyToken = null;
+                    refreshMarketButton(tooltip);
+                }
+            });
+            (tooltip.querySelector('.compact-gear-footer') || actions).before(output);
+            actions.append(button);
+            refreshMarketButton(tooltip);
+        }
+    }
+
     const originalFetch = window.fetch;
 
     if (typeof originalFetch === 'function') {
         window.fetch = function (...args) {
+            const requestUrl = typeof args[0] === 'string' || args[0] instanceof URL ? args[0] : args[0]?.url;
+            if (isGameRequest(requestUrl)) {
+                const sequence = ++marketSyncSequence;
+                if (typeof args[1]?.body === 'string') captureMarketRequest(args[1].body, sequence);
+                else if (typeof args[0]?.clone === 'function') {
+                    try { args[0].clone().text().then(body => captureMarketRequest(body, sequence)).catch(() => {}); } catch {}
+                }
+            }
             const sequence = ++requestSequence;
             const result = Reflect.apply(
                 originalFetch,
@@ -1978,6 +2350,7 @@
 
     XMLHttpRequest.prototype.send = function (...args) {
         if (trackedRequests.get(this)) {
+            captureMarketRequest(args[0]);
             const sequence = ++requestSequence;
             this.addEventListener(
                 'load',
@@ -2654,8 +3027,14 @@
 
         createMetric(
             metrics,
-            '目前地圖預測 EXP/h',
+            '目前地圖預測 EXP/h（校正後）',
             'predictedExp'
+        );
+
+        createMetric(
+            metrics,
+            '目前地圖原始預測 EXP/h',
+            'rawPredictedExp'
         );
 
         createMetric(
@@ -3003,7 +3382,7 @@
 
         element(
             'small',
-            '本工具僅讀取既有 API 回應，不發送額外遊戲請求，不操作角色。所有歷史資料儲存在本機 IndexedDB。',
+            '本工具讀取既有 API 回應；點擊裝備查價時會額外搜尋市場，並使用本機快取與頻率限制，不操作角色。所有歷史資料儲存在本機 IndexedDB。',
             panel
         );
 
@@ -3113,6 +3492,8 @@
             `品質排除：${ownRecords.filter(r=>!usableRecord(r)).length} 筆（保留原始紀錄）
 歷史校正 MAPE：${accuracy.mape === null ? "—" : (accuracy.mape*100).toFixed(2)+"%"}（${accuracy.count} 筆，跨版本）
 模型來源：${model.source}
+魔法模型：${settings.attackType !== 1 ? '未使用' : !settings.autoCalibration ? '手動傷害' : model.inputStatus === 'missing-magic' ? '缺少魔攻，暫停自動預測' : '暫定魔攻倍率；傷害與命中公式仍待實測驗證'}
+目前能力缺少魔攻的舊實測：${model.missingMagicRecords} 筆（保留實測，不納入魔法校正）
 校正資料：${model.calibrationMode}
 校正地圖：${model.trainingMaps} 張
 校正時間：${durationText(model.trainingMs)}
@@ -3313,6 +3694,7 @@ V1.3.0 / V1.4.0 舊樣本均可保留。`;
             ? `${c.job || '未知職業'} Lv.${c.lv}
 目前地圖：${mapName(c.map)}
 面板攻擊：${abilities.attackMin ?? '—'} - ${abilities.attackMax ?? '—'}
+魔法攻擊力：${magicAttack(c) ?? '—'}
 角色命中：${abilities.accuracy ?? '—'}
 攻擊間隔：${c.attackInterval} ms
 已觀察 API：${observed} 筆
@@ -3366,8 +3748,9 @@ V1.3.0 / V1.4.0 舊樣本均可保留。`;
         fields.activeTime.textContent =
             durationText(live.duration);
 
-        fields.predictedExp.textContent =
-            fmt(current?.prediction.expPerHour);
+        const forecasts = forecastRates(analysis, c);
+        fields.predictedExp.textContent = fmt(forecasts.corrected);
+        fields.rawPredictedExp.textContent = fmt(forecasts.raw);
 
         fields.historicalExp.textContent =
             fmt(historical?.expPerHour);
@@ -3418,6 +3801,11 @@ V1.3.0 / V1.4.0 舊樣本均可保留。`;
 
     function tick() {
         try {
+            mountMarketButtons();
+            if (!marketObserver && typeof MutationObserver === 'function' && document.body) {
+                marketObserver = new MutationObserver(mountMarketButtons);
+                marketObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
+            }
             mount();
 
             if (
@@ -3448,6 +3836,16 @@ V1.3.0 / V1.4.0 舊樣本均可保留。`;
     }
 
     window.addEventListener('pagehide', releaseLock);
+    window.addEventListener('storage', event => {
+        if (event.key !== null && event.key !== MARKET_RATE_KEY && event.key !== MARKET_CACHE_KEY) return;
+        if (event.key === null || event.key === MARKET_CACHE_KEY) {
+            try {
+                const stored = JSON.parse(localStorage.getItem(MARKET_CACHE_KEY) || '{}');
+                marketCache = stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {};
+            } catch { marketCache = {}; }
+        }
+        mountMarketButtons();
+    });
     window.addEventListener('pageshow', event => {
         if (event.persisted && activeCharacterId) acquireLock(activeCharacterId);
     });
@@ -3455,6 +3853,7 @@ V1.3.0 / V1.4.0 舊樣本均可保留。`;
         if (activeCharacterId && lockState === 'Busy') acquireLock(activeCharacterId);
     }, 5000);
     setInterval(tick, 2000);
+    setInterval(mountMarketButtons, 1000);
 
     console.info(
         `[Maple Training] V${VERSION} initialized`
