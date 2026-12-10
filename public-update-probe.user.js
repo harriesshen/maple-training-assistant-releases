@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Public Raw Update Probe
 // @namespace    local.test.public-raw-update-probe
-// @version      1.0.0
+// @version      1.0.1
 // @description  Displays its version on the test release repository page.
 // @match        https://github.com/harriesshen/maple-training-assistant-releases
 // @match        https://github.com/harriesshen/maple-training-assistant-releases/*
@@ -13,7 +13,7 @@
 
 (() => {
     const label = document.createElement('div');
-    label.textContent = 'Public Raw Update Probe 1.0.0';
+    label.textContent = 'Public Raw Update Probe 1.0.1';
     Object.assign(label.style, {
         position: 'fixed',
         right: '16px',
