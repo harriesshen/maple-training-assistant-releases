@@ -1,0 +1,3462 @@
+// ==UserScript==
+// @name         楓葉練功分析助手
+// @namespace    local.maple.training
+// @version      1.7.1.1
+// @description  Adaptive training recommendation and persistent combat analytics
+// @match        https://play.szg08.com/game/*
+// @run-at       document-start
+// @grant        none
+// @sandbox      raw
+// @updateURL    https://raw.githubusercontent.com/harriesshen/maple-training-assistant-releases/release/maple-training-assistant.user.js
+// @downloadURL  https://raw.githubusercontent.com/harriesshen/maple-training-assistant-releases/release/maple-training-assistant.user.js
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    const VERSION = '1.7.1.1';
+    const SAMPLE_MS = 60000;
+    const HOUR_MS = 3600000;
+    const DB_NAME = 'maple-training-history';
+    const STORE = 'samples';
+    const SETTINGS_KEY = 'maple-training-settings-v14';
+
+    const DEFAULT_SETTINGS = {
+        autoCalibration: true,
+        minHitRate: 90,
+        levelGap: 5,
+        minMeasuredMinutes: 5,
+        damage: 1000,
+        targets: 3,
+        uptime: 100,
+        expMultiplier: 1,
+        attackType: 0,
+        int: 0,
+        luk: 0,
+        hitOverride: -1,
+        remainingXp: 0
+    };
+
+    let activeCharacterId = null;
+    let settings = { ...DEFAULT_SETTINGS };
+    let lockState = 'Waiting';
+    let lockRelease = null;
+    let lockGeneration = 0;
+    let requestSequence = 0;
+    let acceptedSequence = 0;
+    let panelOpen = false;
+    const channel = typeof BroadcastChannel === 'function'
+        ? new BroadcastChannel('maple-training-history-v141') : null;
+    let character = null;
+    let catalog = null;
+    let catalogRaw = null;
+    let catalogIndex = new Map();
+    let monsterIndex = new Map();
+
+    let history = [];
+    let historyRevision = 0;
+    let storageStatus = 'Initializing';
+    let writeQueue = Promise.resolve();
+
+    let root = null;
+    let dirty = true;
+    let activeTab = 'smart';
+    let observed = 0;
+    let lastCatalogRead = 0;
+
+    let first = null;
+    let last = null;
+    let sampleStart = null;
+    let samplePrevious = null;
+    let sampleDiagnostics = null;
+
+    let analysisCache = null;
+    let analysisCacheKey = null;
+
+    const fields = {};
+
+    const fmt = n =>
+        Number.isFinite(n)
+            ? Math.round(n).toLocaleString('zh-TW')
+            : '—';
+
+    const clamp = (n, min, max) =>
+        Math.max(min, Math.min(max, n));
+
+    const finite = n =>
+        typeof n === 'number' &&
+        Number.isFinite(n);
+
+    const positive = n =>
+        finite(n) && n > 0;
+
+    function characterId(c) {
+        return c?.id == null || c.id === '' ? null : String(c.id);
+    }
+
+    function recordCharacterId(record) {
+        const id = record.characterId ?? parseSignature(record)?.id;
+        return id == null ? null : String(id);
+    }
+
+    function characterRecords(id = activeCharacterId, records = history) {
+        return id === null ? [] : records.filter(r =>
+            recordCharacterId(r) === id && validRecord(r));
+    }
+
+    function defaultSettings(c) {
+        const job = String(c?.job ?? '').toLowerCase();
+        return { ...DEFAULT_SETTINGS, attackType: /mage|magician|wizard|cleric|priest|bishop|sorcerer|法師|僧侶|祭司|主教/.test(job) ? 1 : 0 };
+    }
+
+    function settingsKey(id) {
+        return SETTINGS_KEY + ':character:' + encodeURIComponent(id);
+    }
+
+    function loadSettings(c) {
+        try {
+            const saved = JSON.parse(
+                localStorage.getItem(settingsKey(characterId(c))) || '{}'
+            );
+
+            const result = defaultSettings(c);
+
+            for (const key of Object.keys(result)) {
+                if (typeof result[key] === 'boolean') {
+                    if (typeof saved[key] === 'boolean') {
+                        result[key] = saved[key];
+                    }
+                } else if (finite(saved[key])) {
+                    result[key] = saved[key];
+                }
+            }
+
+            result.minHitRate = clamp(
+                result.minHitRate, 0, 100
+            );
+
+            result.levelGap = clamp(
+                result.levelGap, 0, 999
+            );
+
+            result.minMeasuredMinutes = clamp(
+                result.minMeasuredMinutes, 1, 60
+            );
+
+            result.damage = Math.max(1, result.damage);
+            result.targets = clamp(result.targets, 1, 100);
+            result.uptime = clamp(result.uptime, 1, 100);
+
+            result.expMultiplier = clamp(
+                result.expMultiplier, 0.01, 100
+            );
+
+            result.attackType =
+                result.attackType === 1 ? 1 : 0;
+
+            result.hitOverride = clamp(
+                result.hitOverride, -1, 100
+            );
+
+            result.remainingXp = Math.max(
+                0, result.remainingXp
+            );
+
+            return result;
+        } catch {
+            return defaultSettings(c);
+        }
+    }
+
+    function saveSettings() {
+        if (!activeCharacterId) return;
+        try {
+            localStorage.setItem(
+                settingsKey(activeCharacterId),
+                JSON.stringify(settings)
+            );
+        } catch {}
+    }
+
+    function durationText(ms) {
+        if (!finite(ms) || ms < 0) {
+            return '—';
+        }
+
+        const seconds = Math.floor(ms / 1000);
+
+        return [
+            Math.floor(seconds / 3600),
+            Math.floor(seconds % 3600 / 60),
+            seconds % 60
+        ].map(
+            n => String(n).padStart(2, '0')
+        ).join(':');
+    }
+
+    function etaText(xp, rate) {
+        if (!positive(xp) || !positive(rate)) {
+            return '—';
+        }
+
+        const minutes = Math.ceil(xp / rate * 60);
+
+        const hours = Math.floor(minutes / 60);
+        const rest = minutes % 60;
+
+        return hours > 0
+            ? `${hours} 小時 ${rest} 分`
+            : `${rest} 分鐘`;
+    }
+
+    function stableValue(value) {
+        if (Array.isArray(value)) {
+            return value.map(stableValue);
+        }
+
+        if (value && typeof value === 'object') {
+            return Object.fromEntries(
+                Object.keys(value)
+                    .sort()
+                    .map(key => [
+                        key,
+                        stableValue(value[key])
+                    ])
+            );
+        }
+
+        return value;
+    }
+
+    function characterSignature(c) {
+        const abilities = c.abilities || {};
+
+        return JSON.stringify(stableValue({
+            id: c.id ?? c.name ?? null,
+            job: c.job ?? null,
+            level: c.lv ?? null,
+            attackMin: abilities.attackMin ?? null,
+            attackMax: abilities.attackMax ?? null,
+            accuracy: abilities.accuracy ?? null,
+            magicAttack: abilities.magicAttack ?? null,
+            attackInterval: c.attackInterval ?? null,
+            stats: c.stats ?? null,
+            attackSkill: c.attackSkill ?? null,
+            skills: c.skills ?? null
+        }));
+    }
+
+    function parseSignature(record) {
+        try {
+            return JSON.parse(record.signature);
+        } catch {
+            return null;
+        }
+    }
+
+    function mapName(id) {
+        return catalogIndex.get(String(id))?.name ||
+            history.find(
+                r => String(r.map) === String(id)
+            )?.mapName ||
+            String(id ?? '—');
+    }
+
+    function averageAttack(c) {
+        const min = c?.abilities?.attackMin;
+        const max = c?.abilities?.attackMax;
+
+        if (finite(min) && finite(max)) {
+            return Math.max(1, (min + max) / 2);
+        }
+
+        return positive(max) ? max : 1;
+    }
+
+    function invalidateAnalysis() {
+        analysisCache = null;
+        analysisCacheKey = null;
+        dirty = true;
+    }
+
+    const database = new Promise((resolve, reject) => {
+        try {
+            const request = indexedDB.open(DB_NAME, 1);
+
+            request.onupgradeneeded = () => {
+                const db = request.result;
+
+                if (!db.objectStoreNames.contains(STORE)) {
+                    const store = db.createObjectStore(
+                        STORE,
+                        {
+                            keyPath: 'id',
+                            autoIncrement: true
+                        }
+                    );
+
+                    store.createIndex('map', 'map');
+                    store.createIndex('signature', 'signature');
+                    store.createIndex('createdAt', 'createdAt');
+                }
+            };
+
+            request.onsuccess = () => {
+                const db = request.result;
+
+                db.onversionchange = () => {
+                    db.close();
+                    storageStatus = 'Version changed';
+                    dirty = true;
+                };
+
+                resolve(db);
+            };
+
+            request.onerror = () => {
+                reject(request.error);
+            };
+
+            request.onblocked = () => {
+                storageStatus = 'Blocked';
+                dirty = true;
+            };
+        } catch (error) {
+            reject(error);
+        }
+    });
+
+    async function loadHistory() {
+        const db = await database;
+
+        return new Promise((resolve, reject) => {
+            const tx = db.transaction(STORE, 'readonly');
+
+            const request = tx
+                .objectStore(STORE)
+                .getAll();
+
+            request.onsuccess = () => {
+                resolve(request.result);
+            };
+
+            request.onerror = () => {
+                reject(request.error);
+            };
+
+            tx.onabort = () => {
+                reject(tx.error);
+            };
+        });
+    }
+
+    async function saveSample(sample) {
+        const db = await database;
+
+        return new Promise((resolve, reject) => {
+            const tx = db.transaction(STORE, 'readwrite');
+
+            const request = tx
+                .objectStore(STORE)
+                .add(sample);
+
+            tx.oncomplete = () => {
+                resolve({
+                    ...sample,
+                    id: request.result
+                });
+            };
+
+            tx.onerror = () => {
+                reject(tx.error);
+            };
+
+            tx.onabort = () => {
+                reject(tx.error);
+            };
+        });
+    }
+
+    const historyReady = loadHistory()
+        .then(records => {
+            history = records;
+            historyRevision++;
+            storageStatus = 'Ready';
+            invalidateAnalysis();
+        })
+        .catch(error => {
+            storageStatus = 'Unavailable';
+            dirty = true;
+
+            console.error(
+                '[Maple Training] Database initialization failed',
+                error
+            );
+        });
+
+    function queueSample(sample) {
+        writeQueue = writeQueue
+            .then(() => historyReady)
+            .then(async () => {
+                const saved = await saveSample(sample);
+
+                history.push(saved);
+                channel?.postMessage({ type: "sample" });
+                historyRevision++;
+
+                storageStatus = 'Ready';
+                invalidateAnalysis();
+            })
+            .catch(error => {
+                storageStatus = 'Write failed';
+                dirty = true;
+
+                console.error(
+                    '[Maple Training] Sample save failed',
+                    error
+                );
+            });
+    }
+
+    async function syncHistory() {
+        try {
+            await writeQueue;
+            const records = await loadHistory();
+            const merged = new Map(history.map(r => [r.id, r]));
+            for (const r of records) merged.set(r.id, r);
+            history = [...merged.values()];
+            historyRevision++;
+            invalidateAnalysis();
+        } catch (error) { console.warn('[Maple Training] History sync failed', error); }
+    }
+    if (channel) channel.onmessage = () => { void syncHistory(); };
+
+    function releaseLock() {
+        lockGeneration++;
+        lockRelease?.();
+        lockRelease = null;
+        lockState = 'Waiting';
+        resetSampling();
+    }
+
+    function acquireLock(id) {
+        releaseLock();
+        if (!id) return;
+        if (!navigator.locks?.request) {
+            lockState = 'Unsupported';
+            dirty = true;
+            return;
+        }
+        const generation = lockGeneration;
+        lockState = 'Acquiring';
+        navigator.locks.request('maple-training-sampling:' + id,
+            { mode: 'exclusive', ifAvailable: true }, async lock => {
+                if (generation !== lockGeneration || activeCharacterId !== id) return;
+                if (!lock) { lockState = 'Busy'; dirty = true; return; }
+                lockState = 'Active';
+                resetSampling();
+                dirty = true;
+                void syncHistory();
+                await new Promise(resolve => { lockRelease = resolve; });
+            }).catch(error => {
+                if (generation !== lockGeneration) return;
+                lockState = 'Failed'; dirty = true;
+                console.warn('[Maple Training] Lock failed', error);
+            });
+    }
+
+    function switchCharacter(c) {
+        const id = characterId(c);
+        if (id === activeCharacterId) return id !== null;
+        releaseLock();
+        activeCharacterId = id;
+        character = null;
+        first = last = null;
+        settings = id ? loadSettings(c) : { ...DEFAULT_SETTINGS };
+        if (root) {
+            root.host.remove(); root = null;
+            for (const key of Object.keys(fields)) delete fields[key];
+        }
+        invalidateAnalysis();
+        if (id) acquireLock(id);
+        return id !== null;
+    }
+
+    function refreshCatalog() {
+        try {
+            const raw = sessionStorage.getItem(
+                'mapleSessionCatalog'
+            );
+
+            if (!raw || raw === catalogRaw) {
+                return;
+            }
+
+            const data = JSON.parse(raw);
+
+            if (
+                !Array.isArray(data.maps) ||
+                !Array.isArray(data.mobs) ||
+                !data.maps.length ||
+                !data.mobs.length
+            ) {
+                return;
+            }
+
+            catalog = data;
+            catalogRaw = raw;
+
+            catalogIndex = new Map(
+                data.maps.map(map => [
+                    String(map.id),
+                    map
+                ])
+            );
+
+            monsterIndex = new Map(
+                data.mobs.map(mob => [
+                    String(mob.id),
+                    mob
+                ])
+            );
+
+            invalidateAnalysis();
+        } catch (error) {
+            console.warn(
+                '[Maple Training] Catalog parsing failed',
+                error
+            );
+        }
+    }
+
+    function hitModel(c, monster) {
+        if (settings.hitOverride >= 0) {
+            return settings.hitOverride / 100;
+        }
+
+        const evasion = monster.meta?.evasion;
+
+        if (
+            !finite(evasion) ||
+            evasion < 0 ||
+            !finite(monster.lv)
+        ) {
+            return null;
+        }
+
+        const difference = Math.max(
+            0,
+            monster.lv - Number(c.lv)
+        );
+
+        if (settings.attackType === 1) {
+            const int = finite(c.stats?.int)
+                ? c.stats.int
+                : settings.int;
+
+            const luk = finite(c.stats?.luk)
+                ? c.stats.luk
+                : settings.luk;
+
+            const magicAccuracy =
+                Math.floor(int / 10) +
+                Math.floor(luk / 10);
+
+            const required = Math.floor(
+                (evasion + 1) *
+                (1 + 0.04 * difference)
+            );
+
+            const minimum = Math.round(
+                0.41 * required
+            );
+
+            const ratio = clamp(
+                (magicAccuracy - minimum + 1) /
+                (required - minimum + 1),
+                0,
+                1
+            );
+
+            return clamp(
+                -0.7011618132 * ratio * ratio +
+                1.702139835 * ratio,
+                0,
+                1
+            );
+        }
+
+        const accuracy = c.abilities?.accuracy;
+
+        if (!finite(accuracy)) {
+            return null;
+        }
+
+        const required =
+            (55.2 + 2.15 * difference) *
+            evasion / 15;
+
+        if (required === 0) {
+            return 1;
+        }
+
+        return clamp(
+            2 * accuracy / required - 1,
+            0,
+            1
+        );
+    }
+
+    function describeMap(map, c, applyFilters = true) {
+        const counts = map.spawns?.counts;
+
+        const respawnMs = Number(
+            map.spawns?.normalRespawnMs
+        );
+
+        if (!counts || !positive(respawnMs)) {
+            return null;
+        }
+
+        if (
+            applyFilters &&
+            Number(map.minLevel) > Number(c.lv)
+        ) {
+            return null;
+        }
+
+        let totalXp = 0;
+        let totalCount = 0;
+        let totalHp = 0;
+        let maxLevel = 0;
+        let minHitRate = 1;
+
+        const monsters = [];
+
+        for (const [id, rawCount] of Object.entries(counts)) {
+            const count = Number(rawCount);
+
+            if (!positive(count)) {
+                continue;
+            }
+
+            const monster = monsterIndex.get(String(id));
+
+            if (!monster) {
+                return null;
+            }
+
+            if (monster.isBoss) {
+                continue;
+            }
+
+            if (
+                !positive(monster.hp) ||
+                !finite(monster.xp) ||
+                monster.xp < 0 ||
+                !finite(monster.lv)
+            ) {
+                return null;
+            }
+
+            const hitRate = hitModel(c, monster);
+
+            if (
+                hitRate === null ||
+                hitRate <= 0
+            ) {
+                return null;
+            }
+
+            if (applyFilters) {
+                if (
+                    monster.lv >
+                    Number(c.lv) + settings.levelGap
+                ) {
+                    return null;
+                }
+
+                if (
+                    hitRate <
+                    settings.minHitRate / 100
+                ) {
+                    return null;
+                }
+            }
+
+            monsters.push({
+                id: monster.id,
+                name: monster.name,
+                level: monster.lv,
+                hp: monster.hp,
+                xp: monster.xp,
+                count,
+                hitRate
+            });
+
+            totalXp += monster.xp * count;
+            totalCount += count;
+            totalHp += monster.hp * count;
+
+            maxLevel = Math.max(
+                maxLevel,
+                monster.lv
+            );
+
+            minHitRate = Math.min(
+                minHitRate,
+                hitRate
+            );
+        }
+
+        if (!totalCount || !totalXp) {
+            return null;
+        }
+
+        return {
+            id: map.id,
+            name: map.name,
+            monsters,
+            totalXp,
+            totalCount,
+            totalHp,
+            maxLevel,
+            minHitRate,
+            averageHp: totalHp / totalCount,
+            averageXp: totalXp / totalCount,
+            respawnMs,
+            respawnCap:
+                HOUR_MS / respawnMs *
+                totalXp *
+                settings.expMultiplier
+        };
+    }
+
+    function predictMap(descriptor, c, model) {
+        if (
+            !descriptor ||
+            !positive(c.attackInterval) ||
+            !positive(model.damage) ||
+            !positive(model.effectiveTargets)
+        ) {
+            return null;
+        }
+
+        let attempts = 0;
+
+        for (const monster of descriptor.monsters) {
+            const hits = Math.ceil(
+                monster.hp / model.damage
+            );
+
+            attempts +=
+                monster.count *
+                hits /
+                monster.hitRate;
+        }
+
+        if (!positive(attempts)) {
+            return null;
+        }
+
+        const attackBudget =
+            HOUR_MS /
+            c.attackInterval *
+            model.effectiveTargets;
+
+        const attackCapacity =
+            attackBudget / attempts;
+
+        const respawnCapacity =
+            HOUR_MS / descriptor.respawnMs;
+
+        const cycles = Math.min(
+            attackCapacity,
+            respawnCapacity
+        );
+
+        return {
+            expPerHour:
+                cycles *
+                descriptor.totalXp *
+                settings.expMultiplier,
+
+            killsPerHour:
+                cycles *
+                descriptor.totalCount,
+
+            respawnCap:
+                descriptor.respawnCap,
+
+            bottleneck:
+                attackCapacity < respawnCapacity
+                    ? '攻擊'
+                    : '重生',
+
+            attempts,
+            attackCapacity,
+            respawnCapacity
+        };
+    }
+
+    function validRecord(record) {
+        return (
+            record &&
+            positive(record.durationMs) &&
+            finite(record.xp) &&
+            record.xp >= 0 &&
+            record.map != null
+        );
+    }
+
+    function sampleQuality(record) {
+        if (!validRecord(record)) return {status:'excluded', reason:'invalid-record'};
+        const c = record.counters;
+        if (c && ((finite(c.startActiveMs) && finite(c.endActiveMs) && Math.abs(c.endActiveMs-c.startActiveMs-record.durationMs)>1) || (finite(c.startXp) && finite(c.endXp) && Math.abs(c.endXp-c.startXp-record.xp)>1))) return {status:'excluded', reason:'counter-mismatch'};
+        const wall = record.diagnostics?.wallClockDurationMs;
+        if (!positive(wall)) return {status:'legacy', reason:'missing-wall-clock'};
+        if (record.durationMs > wall * 3 && record.durationMs-wall > 30000) return {status:'excluded', reason:'suspected-batch'};
+        return {status:'accepted', reason:'ok'};
+    }
+
+    function usableRecord(record) { return sampleQuality(record).status !== 'excluded'; }
+
+    function accuracySummary(records) {
+        const errors = [];
+        for (const r of records) {
+            if (!usableRecord(r) || !positive(r.xp) || !positive(r.prediction?.correctedExpPerHour)) continue;
+            const actual = r.xp * HOUR_MS / r.durationMs;
+            errors.push(Math.abs(r.prediction.correctedExpPerHour / actual - 1));
+        }
+        return {count:errors.length, mape:errors.length ? errors.reduce((a,b)=>a+b,0)/errors.length : null, within10:errors.length ? errors.filter(e=>e<=0.1).length/errors.length : null};
+    }
+
+    function aggregateHistory(records) {
+        const groups = new Map();
+
+        for (const record of records) {
+            if (!usableRecord(record)) {
+                continue;
+            }
+
+            const key = String(record.map);
+
+            if (!groups.has(key)) {
+                groups.set(key, {
+                    map: record.map,
+                    mapName: record.mapName,
+                    durationMs: 0,
+                    xp: 0,
+                    kills: 0,
+                    killsDurationMs: 0,
+                    pairedXp: 0,
+                    count: 0,
+                    latestAt: 0
+                });
+            }
+
+            const group = groups.get(key);
+
+            group.durationMs += record.durationMs;
+            group.xp += record.xp;
+            group.count++;
+
+            if (
+                finite(record.kills) &&
+                record.kills >= 0
+            ) {
+                group.kills += record.kills;
+                group.pairedXp += record.xp;
+
+                group.killsDurationMs +=
+                    record.durationMs;
+            }
+
+            group.latestAt = Math.max(
+                group.latestAt,
+                Number(record.createdAt) || 0
+            );
+        }
+
+        return Array.from(groups.values())
+            .map(group => ({
+                ...group,
+                expPerKill: group.kills > 0 ? group.pairedXp / group.kills : null,
+
+                expPerHour:
+                    group.xp *
+                    HOUR_MS /
+                    group.durationMs,
+
+                killsPerHour:
+                    group.killsDurationMs > 0
+                        ? group.kills *
+                          HOUR_MS /
+                          group.killsDurationMs
+                        : null
+            }))
+            .sort(
+                (a, b) => b.expPerHour - a.expPerHour
+            );
+    }
+
+    function currentHistory(c) {
+        if (!c) {
+            return [];
+        }
+
+        const signature = characterSignature(c);
+
+        return characterRecords(characterId(c)).filter(
+            record =>
+                record.signature === signature &&
+                usableRecord(record)
+        );
+    }
+
+    function comparableHistory(c) {
+        const exact = currentHistory(c);
+
+        const exactDuration = exact.reduce(
+            (sum, record) =>
+                sum + record.durationMs,
+            0
+        );
+
+        const related = characterRecords(characterId(c)).filter(record => {
+            if (!usableRecord(record)) {
+                return false;
+            }
+
+            const old = parseSignature(record);
+
+            if (!old) {
+                return false;
+            }
+
+            if (
+                old.id !== (c.id ?? c.name ?? null) ||
+                old.job !== c.job
+            ) {
+                return false;
+            }
+
+            if (
+                Math.abs(
+                    Number(old.level) -
+                    Number(c.lv)
+                ) > 3
+            ) {
+                return false;
+            }
+
+            if (
+                JSON.stringify(stableValue(old.skills)) !==
+                JSON.stringify(stableValue(c.skills ?? null))
+            ) {
+                return false;
+            }
+
+            const oldAttack =
+                (Number(old.attackMin) +
+                 Number(old.attackMax)) / 2;
+
+            if (!positive(oldAttack)) {
+                return false;
+            }
+
+            const attackRatio =
+                averageAttack(c) / oldAttack;
+
+            if (
+                attackRatio < 0.8 ||
+                attackRatio > 1.25
+            ) {
+                return false;
+            }
+
+            if (!positive(old.attackInterval)) {
+                return false;
+            }
+
+            const intervalRatio =
+                c.attackInterval /
+                old.attackInterval;
+
+            return (
+                intervalRatio >= 0.8 &&
+                intervalRatio <= 1.25
+            );
+        });
+
+        return {
+            records: related,
+            mode: related.length
+                ? '相同及相近角色能力'
+                : '無歷史樣本'
+        };
+    }
+
+    function historicalCharacter(record, current) {
+        const old = parseSignature(record);
+
+        if (!old) {
+            return null;
+        }
+
+        return {
+            id: old.id,
+            job: old.job,
+            lv: old.level,
+            attackInterval: old.attackInterval,
+            stats: old.stats || current.stats,
+            skills: old.skills,
+
+            abilities: {
+                attackMin: old.attackMin,
+                attackMax: old.attackMax,
+                accuracy: old.accuracy,
+                magicAttack: old.magicAttack
+            }
+        };
+    }
+
+    function buildTrainingGroups(c, records) {
+        const groups = new Map();
+
+        for (const record of records) {
+            const key = JSON.stringify([
+                record.signature,
+                record.map
+            ]);
+
+            if (!groups.has(key)) {
+                groups.set(key, []);
+            }
+
+            groups.get(key).push(record);
+        }
+
+        const training = [];
+
+        for (const groupRecords of groups.values()) {
+            const record = groupRecords[0];
+
+            const oldCharacter = historicalCharacter(
+                record,
+                c
+            );
+
+            const map = catalogIndex.get(
+                String(record.map)
+            );
+
+            if (!oldCharacter || !map) {
+                continue;
+            }
+
+            const descriptor = describeMap(
+                map,
+                oldCharacter,
+                false
+            );
+
+            if (!descriptor) {
+                continue;
+            }
+
+            const aggregate = aggregateHistory(
+                groupRecords
+            )[0];
+
+            if (
+                !aggregate ||
+                !positive(aggregate.expPerHour)
+            ) {
+                continue;
+            }
+
+            training.push({
+                character: oldCharacter,
+                descriptor,
+                actual: aggregate.expPerHour,
+                actualKills: aggregate.killsPerHour,
+                durationMs: aggregate.durationMs,
+                map: record.map
+            });
+        }
+
+        return training;
+    }
+
+    function fitCombatModel(c) {
+        const baseAttack = averageAttack(c);
+
+        const fallback = {
+            damage: settings.autoCalibration
+                ? baseAttack * 2
+                : settings.damage,
+
+            effectiveTargets:
+                settings.targets *
+                settings.uptime / 100,
+
+            source: settings.autoCalibration
+                ? '基礎假設'
+                : '手動設定',
+
+            trainingMaps: 0,
+            trainingMs: 0,
+            fitError: null,
+            candidates: [],
+            calibrationMode: '無'
+        };
+
+        if (!settings.autoCalibration) {
+            return fallback;
+        }
+
+        const comparable = comparableHistory(c);
+
+        const training = buildTrainingGroups(
+            c,
+            comparable.records
+        );
+
+        if (!training.length) {
+            return fallback;
+        }
+
+        const candidates = [];
+
+        const damageFactors = [
+            0.5, 0.75, 1, 1.25,
+            1.5, 1.75, 2, 2.25,
+            2.5, 3, 3.5, 4,
+            5, 6, 8
+        ];
+
+        const targetFactors = [
+            0.25, 0.5, 0.75, 1,
+            1.25, 1.5, 1.75, 2,
+            2.25, 2.5, 2.75, 3,
+            3.5, 4, 5, 6
+        ];
+
+        for (const damageFactor of damageFactors) {
+            for (const effectiveTargets of targetFactors) {
+                let weightedError = 0;
+                let totalWeight = 0;
+                let valid = true;
+
+                for (const item of training) {
+                    const model = {
+                        damage:
+                            averageAttack(item.character) *
+                            damageFactor,
+
+                        effectiveTargets
+                    };
+
+                    const prediction = predictMap(
+                        item.descriptor,
+                        item.character,
+                        model
+                    );
+
+                    if (
+                        !prediction ||
+                        !positive(prediction.expPerHour)
+                    ) {
+                        valid = false;
+                        break;
+                    }
+
+                    const weight = Math.min(
+                        item.durationMs / SAMPLE_MS,
+                        15
+                    );
+
+                    const expError = Math.log(
+                        prediction.expPerHour /
+                        item.actual
+                    );
+
+                    let loss = expError * expError;
+
+                    if (
+                        positive(item.actualKills) &&
+                        positive(prediction.killsPerHour)
+                    ) {
+                        const killsError = Math.log(
+                            prediction.killsPerHour /
+                            item.actualKills
+                        );
+
+                        loss =
+                            killsError * killsError;
+                    }
+
+                    const relevance = abilityWeight(item.character, c);
+                    weightedError += loss * weight * relevance;
+                    totalWeight += weight * relevance;
+                }
+
+                if (!valid || !totalWeight) {
+                    continue;
+                }
+
+                const dataLoss =
+                    weightedError / totalWeight;
+
+                const regularization =
+                    0.003 *
+                    Math.pow(
+                        Math.log(damageFactor / 2),
+                        2
+                    ) +
+                    0.003 *
+                    Math.pow(
+                        Math.log(effectiveTargets / 3),
+                        2
+                    );
+
+                candidates.push({
+                    damageFactor,
+                    effectiveTargets,
+                    dataLoss,
+                    score: dataLoss + regularization
+                });
+            }
+        }
+
+        candidates.sort(
+            (a, b) => a.score - b.score
+        );
+
+        const best = candidates[0];
+
+        if (!best) {
+            return fallback;
+        }
+
+        const plausible = candidates
+            .filter(
+                item =>
+                    item.score <= best.score + 0.015
+            )
+            .slice(0, 24);
+
+        const uniqueMaps = new Set(
+            training.map(item => String(item.map))
+        );
+
+        return {
+            damage:
+                baseAttack * best.damageFactor,
+
+            damageFactor:
+                best.damageFactor,
+
+            effectiveTargets:
+                best.effectiveTargets,
+
+            source: '歷史資料校正',
+
+            trainingMaps:
+                uniqueMaps.size,
+
+            trainingMs:
+                training.reduce(
+                    (sum, item) =>
+                        sum + item.durationMs,
+                    0
+                ),
+
+            fitError:
+                Math.sqrt(best.dataLoss),
+
+            candidates: plausible,
+
+            calibrationMode:
+                comparable.mode
+        };
+    }
+
+    function predictRange(descriptor, c, model) {
+        const predictions = [];
+
+        for (const candidate of model.candidates || []) {
+            const result = predictMap(
+                descriptor,
+                c,
+                {
+                    damage:
+                        averageAttack(c) *
+                        candidate.damageFactor,
+
+                    effectiveTargets:
+                        candidate.effectiveTargets
+                }
+            );
+
+            if (result) {
+                predictions.push(
+                    result.expPerHour
+                );
+            }
+        }
+
+        if (!predictions.length) {
+            return null;
+        }
+
+        return {
+            low: Math.min(...predictions),
+            high: Math.max(...predictions)
+        };
+    }
+
+    function abilityWeight(old, current) {
+        if (!old || old.job !== current.job) return 0;
+        return Math.exp(-0.5 * Math.abs(Number(old.lv) - Number(current.lv))
+            - 4 * Math.abs(Math.log(averageAttack(old) / averageAttack(current)))
+            - 4 * Math.abs(Math.log(old.attackInterval / current.attackInterval)));
+    }
+
+    function localCorrection(descriptor, evidence, metric) {
+        const own = evidence.filter(e => String(e.id) === String(descriptor.id) && positive(e[metric]));
+        // Do not transfer residuals from unrelated maps without prospective evidence.
+        const weight = own.reduce((sum,e) => sum + e.weight, 0);
+        const logRatio = own.reduce((sum,e) => sum + e.weight * Math.log(e[metric]), 0);
+        return {factor: weight ? clamp(Math.exp(logRatio / (0.2 + weight)), 0.2, 3) : 1,
+            neighbors: own.length, weight, scope: own.length ? 'same-map' : 'neutral'};
+    }
+
+    function buildAnalysis(c) {
+        if (
+            !c ||
+            !catalog ||
+            !positive(c.attackInterval) ||
+            !positive(Number(c.lv))
+        ) {
+            return null;
+        }
+
+        const key = JSON.stringify([
+            characterSignature(c),
+            historyRevision,
+            settings
+        ]);
+
+        if (
+            analysisCache &&
+            analysisCacheKey === key
+        ) {
+            return analysisCache;
+        }
+
+        const model = fitCombatModel(c);
+
+        const exactRecords = currentHistory(c);
+
+        const actualGroups = aggregateHistory(
+            exactRecords
+        );
+
+        const actualIndex = new Map(
+            actualGroups.map(group => [
+                String(group.map),
+                group
+            ])
+        );
+
+        const comparable = comparableHistory(c).records;
+        const buckets = new Map();
+        for (const record of comparable) {
+            const key = JSON.stringify([record.signature, record.map]);
+            if (!buckets.has(key)) buckets.set(key, []);
+            buckets.get(key).push(record);
+        }
+        const evidence = [...buckets.values()].flatMap(records => {
+            const group = aggregateHistory(records)[0];
+            if (!group) return [];
+            const old = historicalCharacter(records[0], c);
+            const d = old && describeMap(catalogIndex.get(String(group.map)) || {}, old, false);
+            const p = d && predictMap(d, old, {damage: averageAttack(old) * (model.damageFactor || 2), effectiveTargets: model.effectiveTargets});
+            if (!p || !positive(p.killsPerHour) || !positive(p.expPerHour)) return [];
+            const weight = Math.min(group.durationMs / SAMPLE_MS, 20) * abilityWeight(old,c);
+            return [{id:d.id, weight, killRatio: positive(group.killsPerHour) ? clamp(group.killsPerHour/p.killsPerHour,0.2,3) : null,
+                xpRatio: positive(group.expPerKill) ? clamp(group.expPerKill/(p.expPerHour/p.killsPerHour),0.2,3) : null}];
+        });
+        const recommendations = [];
+        const theoretical = [];
+
+        const measuredThreshold =
+            settings.minMeasuredMinutes *
+            SAMPLE_MS;
+
+        for (const map of catalog.maps) {
+            const descriptor = describeMap(
+                map,
+                c,
+                true
+            );
+
+            if (!descriptor) {
+                continue;
+            }
+
+            const prediction = predictMap(
+                descriptor,
+                c,
+                model
+            );
+
+            if (!prediction) {
+                continue;
+            }
+
+            const actual = actualIndex.get(
+                String(map.id)
+            );
+
+            const range = predictRange(
+                descriptor,
+                c,
+                model
+            );
+
+            const neutral = {factor:1,neighbors:0,weight:0};
+            const killCorrection = settings.autoCalibration ? localCorrection(descriptor,evidence,'killRatio') : neutral;
+            const xpCorrection = settings.autoCalibration ? localCorrection(descriptor,evidence,'xpRatio') : neutral;
+            const adjustedKills = Math.min(HOUR_MS / descriptor.respawnMs * descriptor.totalCount, prediction.killsPerHour * killCorrection.factor);
+            const adjustedXpPerKill = prediction.expPerHour / prediction.killsPerHour * xpCorrection.factor;
+            const adjusted = Math.min(prediction.respawnCap, adjustedKills * adjustedXpPerKill);
+            const correction = {factor: adjusted / prediction.expPerHour, neighbors: Math.max(killCorrection.neighbors,xpCorrection.neighbors), killCorrection, xpCorrection};
+            let rate = adjusted;
+            let source = model.trainingMaps > 0
+                ? '校正預測'
+                : '基礎預測';
+
+            let confidence =
+                Math.min(killCorrection.weight, xpCorrection.weight) >= 3
+                    ? '中'
+                    : '低';
+
+            if (actual) {
+                if (
+                    actual.durationMs >=
+                    measuredThreshold
+                ) {
+                    rate = actual.expPerHour;
+                    source = '實測';
+                    confidence = '較高';
+                } else {
+                    const weight = clamp(
+                        actual.durationMs /
+                        measuredThreshold,
+                        0,
+                        1
+                    );
+
+                    rate =
+                        actual.expPerHour * weight +
+                        adjusted *
+                        (1 - weight);
+
+                    source = '實測混合';
+                    confidence = '中';
+                }
+            }
+
+            const mapAccuracy = accuracySummary(comparable.filter(r => String(r.map) === String(map.id)));
+            if (mapAccuracy.count >= 2 && mapAccuracy.mape > 0.20 && source !== '實測') confidence = '低';
+            const result = {
+                mapAccuracy,
+                id: map.id,
+                name: map.name,
+                descriptor,
+                prediction,
+                actual: actual || null,
+                rate,
+                source,
+                confidence,
+                correction,
+                adjusted,
+                adjustedKills,
+                adjustedXpPerKill,
+                range
+            };
+
+            recommendations.push(result);
+
+            theoretical.push({
+                ...result,
+                rate: prediction.expPerHour,
+                source: '理論預測'
+            });
+        }
+
+        recommendations.sort(
+            (a, b) => b.rate - a.rate
+        );
+
+        theoretical.sort(
+            (a, b) => b.rate - a.rate
+        );
+
+        analysisCache = {
+            model,
+            recommendations,
+            theoretical,
+            actualGroups,
+            exactRecords,
+            exploration: recommendations.filter(r => !r.actual || r.actual.durationMs < measuredThreshold).slice(0,3),
+            totalMaps: catalog.maps.length,
+            eligibleMaps: recommendations.length
+        };
+
+        analysisCacheKey = key;
+
+        return analysisCache;
+    }
+
+    function makeSnapshot(c) {
+        const report = c?.sessionReport;
+
+        if (
+            !c ||
+            !c.map ||
+            !report ||
+            !finite(report.activeMs) ||
+            !finite(report.xp) ||
+            report.activeMs < 0 ||
+            report.xp < 0
+        ) {
+            return null;
+        }
+
+        const signature = characterSignature(c);
+
+        return {
+            key: JSON.stringify([
+                signature,
+                c.map,
+                report.startedAt ?? null
+            ]),
+
+            signature,
+            characterId: c.id ?? c.name ?? null,
+            job: c.job ?? null,
+            level: c.lv ?? null,
+            map: c.map,
+
+            activeMs: report.activeMs,
+            xp: report.xp,
+
+            kills: finite(report.kills)
+                ? report.kills
+                : null,
+
+            attackMin:
+                c.abilities?.attackMin ?? null,
+
+            attackMax:
+                c.abilities?.attackMax ?? null,
+
+            accuracy:
+                c.abilities?.accuracy ?? null,
+
+            attackInterval:
+                c.attackInterval ?? null,
+
+            sessionStartedAt:
+                report.startedAt ?? null,
+
+            capturedAt: Date.now(),
+            monotonicAt: performance.now()
+        };
+    }
+
+    function predictionSnapshot(c) {
+        try {
+            const analysis = buildAnalysis(c);
+
+            if (!analysis) {
+                return null;
+            }
+
+            const descriptor = describeMap(
+                catalogIndex.get(String(c.map)) || {},
+                c,
+                false
+            );
+
+            if (!descriptor) {
+                return null;
+            }
+
+            const prediction = predictMap(
+                descriptor,
+                c,
+                analysis.model
+            );
+
+            if (!prediction) {
+                return null;
+            }
+
+            const ranked = analysis.recommendations.find(r => String(r.id) === String(c.map));
+            return {
+                correctedExpPerHour: ranked?.adjusted ?? null,
+                correctedKillsPerHour: ranked?.adjustedKills ?? null,
+                correctedXpPerKill: ranked?.adjustedXpPerKill ?? null,
+                predictedAt: Date.now(),
+                estimatedExpPerHour:
+                    prediction.expPerHour,
+
+                estimatedKillsPerHour:
+                    prediction.killsPerHour,
+
+                respawnCapExpPerHour:
+                    prediction.respawnCap,
+
+                modelSource:
+                    analysis.model.source,
+
+                trainingMaps:
+                    analysis.model.trainingMaps,
+
+                modelParams: {
+                    damage:
+                        analysis.model.damage,
+
+                    effectiveTargets:
+                        analysis.model.effectiveTargets,
+
+                    minHitRate:
+                        settings.minHitRate,
+
+                    expMultiplier:
+                        settings.expMultiplier,
+
+                    attackType:
+                        settings.attackType
+                }
+            };
+        } catch {
+            return null;
+        }
+    }
+
+    function resetSampling(snapshot = null, c = null) {
+        sampleStart = snapshot;
+        samplePrevious = snapshot;
+
+        sampleDiagnostics = snapshot
+            ? {
+                responseCount: 1,
+                intervalCount: 0,
+                intervalTotalMs: 0,
+                maxIntervalMs: 0,
+                hiddenObserved: document.hidden,
+                prediction: c
+                    ? predictionSnapshot(c)
+                    : null
+            }
+            : null;
+    }
+
+    function counterReset(current, previous) {
+        return (
+            current.activeMs < previous.activeMs ||
+            current.xp < previous.xp ||
+            (
+                current.kills !== null &&
+                previous.kills !== null &&
+                current.kills < previous.kills
+            )
+        );
+    }
+
+    function collectSample(current, c) {
+        if (!current || lockState !== "Active" || characterId(c) !== activeCharacterId) {
+            resetSampling();
+            return;
+        }
+
+        if (
+            !sampleStart ||
+            !samplePrevious ||
+            !sampleDiagnostics ||
+            sampleStart.key !== current.key ||
+            counterReset(current, samplePrevious)
+        ) {
+            resetSampling(current, c);
+            return;
+        }
+
+        const gap = Math.max(
+            0,
+            current.monotonicAt -
+            samplePrevious.monotonicAt
+        );
+
+        sampleDiagnostics.responseCount++;
+        sampleDiagnostics.intervalCount++;
+
+        sampleDiagnostics.intervalTotalMs += gap;
+
+        sampleDiagnostics.maxIntervalMs = Math.max(
+            sampleDiagnostics.maxIntervalMs,
+            gap
+        );
+
+        sampleDiagnostics.hiddenObserved =
+            sampleDiagnostics.hiddenObserved ||
+            document.hidden;
+
+        samplePrevious = current;
+
+        const duration =
+            current.activeMs -
+            sampleStart.activeMs;
+
+        if (duration < SAMPLE_MS) {
+            return;
+        }
+
+        const gainedXp =
+            current.xp -
+            sampleStart.xp;
+
+        const gainedKills =
+            current.kills !== null &&
+            sampleStart.kills !== null
+                ? current.kills -
+                  sampleStart.kills
+                : null;
+
+        const actualExp =
+            gainedXp * HOUR_MS / duration;
+
+        const prediction =
+            sampleDiagnostics.prediction;
+
+        const estimatedExp =
+            prediction?.estimatedExpPerHour;
+
+        const sample = {
+            schemaVersion: 5,
+            scriptVersion: VERSION,
+
+            signature: current.signature,
+            characterId: current.characterId,
+            job: current.job,
+            level: current.level,
+
+            map: current.map,
+            mapName: mapName(current.map),
+
+            durationMs: duration,
+            xp: gainedXp,
+            kills: gainedKills,
+
+            expPerHour: actualExp,
+
+            killsPerHour:
+                gainedKills !== null
+                    ? gainedKills *
+                      HOUR_MS /
+                      duration
+                    : null,
+
+            attackMin: current.attackMin,
+            attackMax: current.attackMax,
+            accuracy: current.accuracy,
+            attackInterval: current.attackInterval,
+
+            startedAt: sampleStart.capturedAt,
+            createdAt: current.capturedAt,
+
+            sessionStartedAt:
+                current.sessionStartedAt,
+
+            counters: {
+                startActiveMs:
+                    sampleStart.activeMs,
+
+                endActiveMs:
+                    current.activeMs,
+
+                startXp:
+                    sampleStart.xp,
+
+                endXp:
+                    current.xp
+            },
+
+            diagnostics: {
+                apiResponseCount:
+                    sampleDiagnostics.responseCount,
+
+                averageResponseIntervalMs:
+                    sampleDiagnostics.intervalCount > 0
+                        ? sampleDiagnostics.intervalTotalMs /
+                          sampleDiagnostics.intervalCount
+                        : null,
+
+                maxResponseIntervalMs:
+                    sampleDiagnostics.maxIntervalMs,
+
+                wallClockDurationMs:
+                    current.monotonicAt -
+                    sampleStart.monotonicAt,
+
+                longSample:
+                    duration > SAMPLE_MS * 1.5,
+
+                hiddenObserved:
+                    sampleDiagnostics.hiddenObserved
+            },
+
+            prediction,
+
+            predictionErrorPercent:
+                positive(estimatedExp)
+                    ? (actualExp - estimatedExp) /
+                      estimatedExp * 100
+                    : null,
+
+            actualXpPerKill: positive(gainedKills) ? gainedXp / gainedKills : null,
+            correctedPredictionErrorPercent: positive(prediction?.correctedExpPerHour) ? (actualExp / prediction.correctedExpPerHour - 1) * 100 : null,
+            combat: {
+                attackCount: null,
+                hitCount: null,
+                missCount: null,
+                totalDamage: null,
+                averageEffectiveDamage: null,
+                averageTargetsPerAttack: null,
+                partySize: null,
+                expMultiplier: null
+            }
+        };
+
+        // Include the just-finished sample in the next prediction only after its window ends.
+        sample.quality = sampleQuality(sample);
+        queueSample(sample);
+        resetSampling(current, c);
+    }
+
+    function ingest(data, sequence) {
+        if (sequence <= acceptedSequence) return;
+        const c = data?.character;
+        if (!c) return;
+        acceptedSequence = sequence;
+        if (!switchCharacter(c)) return;
+
+        if (
+            !c ||
+            !positive(c.attackInterval) ||
+            !c.map
+        ) {
+            return;
+        }
+
+        character = c;
+        observed++;
+
+        const snapshot = makeSnapshot(c);
+
+        if (!snapshot) {
+            first = null;
+            last = null;
+            resetSampling();
+            dirty = true;
+            return;
+        }
+
+        if (
+            !first ||
+            !last ||
+            first.key !== snapshot.key ||
+            counterReset(snapshot, last)
+        ) {
+            first = snapshot;
+        }
+
+        last = snapshot;
+
+        try {
+            collectSample(snapshot, c);
+        } catch (error) {
+            console.error(
+                '[Maple Training] Sampling failed',
+                error
+            );
+        }
+
+        dirty = true;
+    }
+
+    function isGameRequest(url) {
+        try {
+            const target = new URL(
+                url,
+                location.href
+            );
+
+            return (
+                target.origin === location.origin &&
+                target.pathname === '/api/game'
+            );
+        } catch {
+            return false;
+        }
+    }
+
+    const originalFetch = window.fetch;
+
+    if (typeof originalFetch === 'function') {
+        window.fetch = function (...args) {
+            const sequence = ++requestSequence;
+            const result = Reflect.apply(
+                originalFetch,
+                this,
+                args
+            );
+
+            const url =
+                typeof args[0] === 'string' ||
+                args[0] instanceof URL
+                    ? args[0]
+                    : args[0]?.url;
+
+            if (isGameRequest(url)) {
+                result.then(response => {
+                    try {
+                        if (!response.ok) {
+                            return;
+                        }
+
+                        response
+                            .clone()
+                            .json()
+                            .then(data => ingest(data, sequence))
+                            .catch(() => {});
+                    } catch {}
+                }, () => {});
+            }
+
+            return result;
+        };
+    }
+
+    const originalOpen =
+        XMLHttpRequest.prototype.open;
+
+    const originalSend =
+        XMLHttpRequest.prototype.send;
+
+    const trackedRequests = new WeakMap();
+
+    XMLHttpRequest.prototype.open = function (...args) {
+        const result = Reflect.apply(
+            originalOpen,
+            this,
+            args
+        );
+
+        trackedRequests.set(
+            this,
+            isGameRequest(args[1])
+        );
+
+        return result;
+    };
+
+    XMLHttpRequest.prototype.send = function (...args) {
+        if (trackedRequests.get(this)) {
+            const sequence = ++requestSequence;
+            this.addEventListener(
+                'load',
+                () => {
+                    try {
+                        if (
+                            this.status < 200 ||
+                            this.status >= 300
+                        ) {
+                            return;
+                        }
+
+                        const data =
+                            this.responseType === 'json'
+                                ? this.response
+                                : JSON.parse(this.responseText);
+
+                        ingest(data, sequence);
+                    } catch {}
+                },
+                { once: true }
+            );
+        }
+
+        return Reflect.apply(
+            originalSend,
+            this,
+            args
+        );
+    };
+
+    document.addEventListener(
+        'visibilitychange',
+        () => {
+            if (
+                document.hidden &&
+                sampleDiagnostics
+            ) {
+                sampleDiagnostics.hiddenObserved = true;
+            }
+
+            dirty = true;
+        }
+    );
+
+    function getLiveMetrics() {
+        const duration =
+            first && last
+                ? Math.max(
+                    0,
+                    last.activeMs -
+                    first.activeMs
+                )
+                : 0;
+
+        const xp =
+            first && last
+                ? last.xp - first.xp
+                : 0;
+
+        const kills =
+            first &&
+            last &&
+            first.kills !== null &&
+            last.kills !== null
+                ? last.kills - first.kills
+                : null;
+
+        return {
+            duration,
+            xp,
+            kills,
+
+            expPerHour:
+                duration > 0
+                    ? xp * HOUR_MS / duration
+                    : null,
+
+            killsPerHour:
+                duration > 0 &&
+                kills !== null
+                    ? kills * HOUR_MS / duration
+                    : null
+        };
+    }
+
+    async function exportHistory(scope = 'all') {
+        const id = activeCharacterId;
+        if (scope === 'character' && !id) throw new Error('Character unavailable');
+        const exportCharacter = character;
+        const exportSettings = { ...settings };
+        const exportAnalysis = character ? buildAnalysis(character) : null;
+        await writeQueue;
+        const allRecords = await loadHistory();
+        const records = scope === 'character' ? characterRecords(id, allRecords) : allRecords;
+
+        const analysis = exportAnalysis;
+
+        const payload = {
+            version: VERSION,
+            scope,
+            characterId: id,
+            exportedAt: new Date().toISOString(),
+            sampleDurationMs: SAMPLE_MS,
+            sampleCount: records.length,
+            settings: exportSettings,
+
+            currentCharacter: exportCharacter
+                ? {
+                    signature:
+                        characterSignature(exportCharacter),
+
+                    job: exportCharacter.job,
+                    level: exportCharacter.lv,
+                    map: exportCharacter.map,
+                    stats: exportCharacter.stats,
+                    abilities: exportCharacter.abilities,
+                    attackInterval: exportCharacter.attackInterval
+                }
+                : null,
+
+            currentAnalysis: analysis
+                ? {
+                    model: analysis.model,
+                    exploration: analysis.exploration.map(r => ({map:r.id,mapName:r.name,expPerHour:r.rate,confidence:r.confidence})),
+
+                    recommendations:
+                        analysis.recommendations
+                            .slice(0, 20)
+                            .map(item => ({
+                                map: item.id,
+                                mapName: item.name,
+                                expPerHour: item.rate,
+                                source: item.source,
+                                confidence: item.confidence,
+
+                                predictedExpPerHour:
+                                    item.prediction.expPerHour,
+                                adjustedExpPerHour: item.adjusted,
+                                localCorrection: item.correction,
+                                mapAccuracy: item.mapAccuracy,
+                                adjustedKillsPerHour: item.adjustedKills,
+                                adjustedXpPerKill: item.adjustedXpPerKill,
+                                actualXpPerKill: item.actual?.expPerKill ?? null,
+
+                                actualExpPerHour:
+                                    item.actual?.expPerHour ??
+                                    null,
+
+                                measuredDurationMs:
+                                    item.actual?.durationMs ??
+                                    0,
+
+                                predictionRange:
+                                    item.range,
+
+                                minHitRate:
+                                    item.descriptor.minHitRate,
+
+                                averageMonsterHp:
+                                    item.descriptor.averageHp,
+
+                                respawnCap:
+                                    item.descriptor.respawnCap
+                            }))
+                }
+                : null,
+
+            qualitySummary: {excluded:records.filter(r=>!usableRecord(r)).length, legacy:records.filter(r=>sampleQuality(r).status==='legacy').length, accuracy:accuracySummary(records)},
+            samples: records.map(r=>({...r,quality:sampleQuality(r)}))
+        };
+
+        const blob = new Blob(
+            [JSON.stringify(payload, null, 2)],
+            {
+                type: 'application/json'
+            }
+        );
+
+        const url = URL.createObjectURL(blob);
+
+        const link = document.createElement('a');
+
+        link.href = url;
+
+        link.download =
+            (scope === 'character' ? 'maple-training-character-' : 'maple-training-history-') +
+            new Date().toISOString().slice(0, 10) +
+            '.json';
+
+        document.body.append(link);
+
+        link.click();
+        link.remove();
+
+        setTimeout(() => {
+            URL.revokeObjectURL(url);
+        }, 1000);
+    }
+
+    function element(tag, text, parent) {
+        const node = document.createElement(tag);
+
+        if (text != null) {
+            node.textContent = String(text);
+        }
+
+        if (parent) {
+            parent.append(node);
+        }
+
+        return node;
+    }
+
+    function createMetric(parent, label, key) {
+        const box = element('div', null, parent);
+
+        box.className = 'metric';
+
+        element('small', label, box);
+
+        fields[key] = element(
+            'strong',
+            '—',
+            box
+        );
+    }
+
+    function createNumberField(
+        parent,
+        key,
+        label,
+        min,
+        max,
+        step = 1
+    ) {
+        const wrapper = element(
+            'label',
+            label,
+            parent
+        );
+
+        const input = element(
+            'input',
+            null,
+            wrapper
+        );
+
+        Object.assign(input, {
+            type: 'number',
+            min,
+            max,
+            step,
+            value: settings[key]
+        });
+
+        input.addEventListener('change', () => {
+            if (
+                !input.checkValidity() ||
+                input.value === ''
+            ) {
+                input.value = settings[key];
+                return;
+            }
+
+            settings[key] = Number(input.value);
+
+            saveSettings();
+            invalidateAnalysis();
+            resetSampling(last, character);
+            render();
+        });
+
+        return input;
+    }
+
+    function createCheckbox(parent, key, label) {
+        const wrapper = element(
+            'label',
+            label,
+            parent
+        );
+
+        const input = element(
+            'input',
+            null,
+            wrapper
+        );
+
+        input.type = 'checkbox';
+        input.checked = settings[key];
+
+        input.addEventListener('change', () => {
+            settings[key] = input.checked;
+
+            saveSettings();
+            invalidateAnalysis();
+            resetSampling(last, character);
+            render();
+        });
+
+        return input;
+    }
+
+    function createTable(parent, key) {
+        const wrapper = element(
+            'div',
+            null,
+            parent
+        );
+
+        wrapper.className = 'table-wrapper';
+
+        const table = element(
+            'table',
+            null,
+            wrapper
+        );
+
+        fields[key + 'Head'] = element(
+            'thead',
+            null,
+            table
+        );
+
+        fields[key + 'Rows'] = element(
+            'tbody',
+            null,
+            table
+        );
+    }
+
+    function setTableHeader(key, labels) {
+        const head = fields[key + 'Head'];
+
+        head.replaceChildren();
+
+        const row = element(
+            'tr',
+            null,
+            head
+        );
+
+        for (const label of labels) {
+            element('th', label, row);
+        }
+
+        fields[key + 'Rows'].replaceChildren();
+    }
+
+    function addRow(key, values, current = false) {
+        const row = element(
+            'tr',
+            null,
+            fields[key + 'Rows']
+        );
+
+        if (current) {
+            row.className = 'current';
+        }
+
+        for (const value of values) {
+            element(
+                'td',
+                value ?? '—',
+                row
+            );
+        }
+
+        return row;
+    }
+
+    function mount() {
+        if (root || !document.body) {
+            return;
+        }
+
+        const host = element(
+            'div',
+            null,
+            document.body
+        );
+
+        host.style.cssText = `
+            position: fixed;
+            right: 12px;
+            bottom: 12px;
+            z-index: 2147483647;
+        `;
+
+        root = host.attachShadow({
+            mode: 'closed'
+        });
+
+        element('style', `
+            :host {
+                all: initial;
+            }
+
+            * {
+                box-sizing: border-box;
+            }
+
+            button, input {
+                font: inherit;
+            }
+
+            button {
+                cursor: pointer;
+                border: 0;
+                border-radius: 7px;
+                background: #285e60;
+                color: #f2faf8;
+                padding: 9px 12px;
+            }
+
+            button:hover {
+                filter: brightness(1.15);
+            }
+
+            button:disabled {
+                opacity: 0.5;
+                cursor: wait;
+            }
+
+            button.active {
+                background: #77d6a7;
+                color: #14232e;
+                font-weight: 700;
+            }
+
+            section {
+                width: min(610px, 94vw);
+                max-height: 83vh;
+                overflow: auto;
+                background: #14232e;
+                color: #e7f0f3;
+                border: 1px solid #49616c;
+                border-radius: 12px;
+                padding: 16px;
+                font: 13px/1.6 system-ui, sans-serif;
+                box-shadow: 0 8px 30px #0007;
+                margin-top: 8px;
+            }
+
+            h3 {
+                margin: 0 0 10px;
+                font-size: 18px;
+            }
+
+            h4 {
+                margin: 14px 0 8px;
+                font-size: 15px;
+            }
+
+            p {
+                margin: 8px 0;
+                white-space: pre-line;
+                overflow-wrap: anywhere;
+            }
+
+            small {
+                color: #b3c8d0;
+            }
+
+            .metrics {
+                display: grid;
+                grid-template-columns: repeat(
+                    2,
+                    minmax(0, 1fr)
+                );
+                gap: 8px;
+                margin: 12px 0;
+            }
+
+            .metric {
+                background: #203540;
+                border-radius: 8px;
+                padding: 10px;
+                min-width: 0;
+            }
+
+            .metric strong {
+                display: block;
+                font-size: 20px;
+                font-variant-numeric: tabular-nums;
+                overflow-wrap: anywhere;
+            }
+
+            .metric:first-child strong {
+                color: #77d6a7;
+            }
+
+            .recommendation {
+                border: 1px solid #49616c;
+                border-radius: 9px;
+                padding: 12px;
+                margin: 12px 0;
+                background: #1b303a;
+            }
+
+            .recommendation strong {
+                display: block;
+                font-size: 18px;
+            }
+
+            .recommendation .rate {
+                font-size: 26px;
+                color: #77d6a7;
+                font-weight: 700;
+            }
+
+            .toolbar {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 6px;
+                margin: 12px 0;
+            }
+
+            .progress {
+                height: 8px;
+                background: #354b56;
+                border-radius: 8px;
+                overflow: hidden;
+                margin: 8px 0;
+            }
+
+            .progress-bar {
+                height: 100%;
+                width: 0%;
+                background: #77d6a7;
+                transition: width 0.2s;
+            }
+
+            .table-wrapper {
+                overflow-x: auto;
+            }
+
+            table {
+                width: 100%;
+                border-collapse: collapse;
+                font-size: 12px;
+            }
+
+            th, td {
+                padding: 8px 5px;
+                text-align: left;
+                border-bottom: 1px solid #354b56;
+                overflow-wrap: anywhere;
+            }
+
+            th {
+                color: #b3c8d0;
+            }
+
+            tr.current {
+                background: #24443e;
+            }
+
+            label {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 10px;
+                margin: 8px 0;
+            }
+
+            input[type="number"] {
+                width: 105px;
+                background: #253b48;
+                color: #fff;
+                border: 1px solid #58707c;
+                border-radius: 5px;
+                padding: 6px;
+            }
+
+            input[type="checkbox"] {
+                accent-color: #77d6a7;
+                width: 17px;
+                height: 17px;
+            }
+
+            details {
+                border: 1px solid #354b56;
+                border-radius: 8px;
+                padding: 10px;
+                margin: 12px 0;
+            }
+
+            summary {
+                cursor: pointer;
+                font-weight: 700;
+            }
+
+            .muted {
+                color: #b3c8d0;
+            }
+
+            [hidden] {
+                display: none !important;
+            }
+        `, root);
+
+        const toggle = element(
+            'button',
+            '智慧練功分析',
+            root
+        );
+
+        const panel = element(
+            'section',
+            null,
+            root
+        );
+
+        panel.hidden = !panelOpen;
+
+        toggle.onclick = () => {
+            panel.hidden = !panel.hidden;
+            panelOpen = !panel.hidden;
+            dirty = true;
+            render();
+        };
+
+        element(
+            'h3',
+            `智慧練功推薦助手 V${VERSION}`,
+            panel
+        );
+
+        fields.status = element(
+            'p',
+            '等待角色資料…',
+            panel
+        );
+
+        fields.storage = element(
+            'small',
+            '資料庫初始化中…',
+            panel
+        );
+
+        const manager = element('div', null, panel);
+        manager.className = 'recommendation';
+        element('strong', '角色獨立管理', manager);
+        fields.manager = element('p', '', manager);
+        const bar = element('div', null, manager);
+        bar.className = 'progress';
+        fields.calibrationBar = element('div', null, bar);
+        fields.calibrationBar.className = 'progress-bar';
+        fields.nextMap = element('p', '', manager);
+        const retry = element('button', '重新取得採樣權限', manager);
+        retry.onclick = () => { if (lockState !== 'Active') acquireLock(activeCharacterId); };
+        const exportOne = element('button', '匯出目前角色', manager);
+        exportOne.onclick = async () => {
+            exportOne.disabled = true;
+            try { await exportHistory('character'); }
+            catch (error) { alert('匯出失敗：' + error.message); }
+            finally { exportOne.disabled = false; }
+        };
+        const metrics = element(
+            'div',
+            null,
+            panel
+        );
+
+        metrics.className = 'metrics';
+
+        createMetric(
+            metrics,
+            '即時實測 EXP/h',
+            'actualExp'
+        );
+
+        createMetric(
+            metrics,
+            '目前地圖預測 EXP/h',
+            'predictedExp'
+        );
+
+        createMetric(
+            metrics,
+            '即時 Kills/h',
+            'actualKills'
+        );
+
+        createMetric(
+            metrics,
+            '有效戰鬥時間',
+            'activeTime'
+        );
+
+        createMetric(
+            metrics,
+            '目前地圖歷史 EXP/h',
+            'historicalExp'
+        );
+
+        createMetric(
+            metrics,
+            '預計升級時間',
+            'levelEta'
+        );
+
+        const progress = element(
+            'div',
+            null,
+            panel
+        );
+
+        progress.className = 'progress';
+
+        fields.progressBar = element(
+            'div',
+            null,
+            progress
+        );
+
+        fields.progressBar.className =
+            'progress-bar';
+
+        fields.sampleStatus = element(
+            'small',
+            '',
+            panel
+        );
+
+        const toolbar = element(
+            'div',
+            null,
+            panel
+        );
+
+        toolbar.className = 'toolbar';
+
+        fields.tabButtons = {};
+
+        const tabs = [
+            ['smart', '智慧推薦'],
+            ['actual', '實測排行'],
+            ['estimate', '理論排行'],
+            ['history', '歷史紀錄'],
+            ['settings', '設定']
+        ];
+
+        for (const [key, label] of tabs) {
+            const button = element(
+                'button',
+                label,
+                toolbar
+            );
+
+            fields.tabButtons[key] = button;
+
+            button.onclick = () => {
+                activeTab = key;
+                dirty = true;
+                render();
+            };
+        }
+
+        const exportButton = element(
+            'button',
+            '匯出全部角色 JSON',
+            toolbar
+        );
+
+        exportButton.onclick = async () => {
+            exportButton.disabled = true;
+
+            try {
+                await exportHistory();
+            } catch (error) {
+                console.error(error);
+
+                alert(
+                    '匯出失敗：' +
+                    (error?.message || 'Unknown error')
+                );
+            } finally {
+                exportButton.disabled = false;
+            }
+        };
+
+        fields.panels = {};
+
+        for (const [key] of tabs) {
+            fields.panels[key] = element(
+                'div',
+                null,
+                panel
+            );
+        }
+
+        const smart = fields.panels.smart;
+
+        const best = element(
+            'div',
+            null,
+            smart
+        );
+
+        best.className = 'recommendation';
+
+        element(
+            'small',
+            '目前最高推薦地圖',
+            best
+        );
+
+        fields.bestMap = element(
+            'strong',
+            '等待分析',
+            best
+        );
+
+        fields.bestRate = element(
+            'div',
+            '—',
+            best
+        );
+
+        fields.bestRate.className = 'rate';
+
+        fields.bestDetail = element(
+            'p',
+            '',
+            best
+        );
+
+        fields.bestMeasured = element(
+            'p',
+            '',
+            smart
+        );
+
+        fields.modelInfo = element(
+            'p',
+            '',
+            smart
+        );
+
+        element(
+            'h4',
+            '全地圖智慧推薦 TOP 15',
+            smart
+        );
+
+        createTable(smart, 'smart');
+
+        element(
+            'small',
+            '預測區間來自相近模型參數，並非統計信賴區間。未測試地圖仍需實際驗證。',
+            smart
+        );
+
+        fields.actualInfo = element(
+            'p',
+            '',
+            fields.panels.actual
+        );
+
+        createTable(
+            fields.panels.actual,
+            'actual'
+        );
+
+        fields.estimateInfo = element(
+            'p',
+            '',
+            fields.panels.estimate
+        );
+
+        createTable(
+            fields.panels.estimate,
+            'estimate'
+        );
+
+        fields.historyInfo = element(
+            'p',
+            '',
+            fields.panels.history
+        );
+
+        createTable(
+            fields.panels.history,
+            'history'
+        );
+
+        const options = fields.panels.settings;
+
+        element(
+            'h4',
+            '智慧推薦設定',
+            options
+        );
+
+        createCheckbox(
+            options,
+            'autoCalibration',
+            '自動校正戰鬥模型'
+        );
+
+        createNumberField(
+            options,
+            'minHitRate',
+            '最低預估命中率 %',
+            0, 100
+        );
+
+        createNumberField(
+            options,
+            'levelGap',
+            '怪物最高等級差',
+            0, 999
+        );
+
+        createNumberField(
+            options,
+            'minMeasuredMinutes',
+            '優先採信實測時間（分鐘）',
+            1, 60
+        );
+
+        createNumberField(
+            options,
+            'remainingXp',
+            '距離下一級剩餘經驗',
+            0, 1e12
+        );
+
+        createNumberField(
+            options,
+            'expMultiplier',
+            '預測經驗倍率',
+            0.01, 100, 0.01
+        );
+
+        const advanced = element(
+            'details',
+            null,
+            options
+        );
+
+        element(
+            'summary',
+            '進階戰鬥模型參數',
+            advanced
+        );
+
+        element(
+            'small',
+            '自動校正開啟時，傷害與有效目標數會優先使用歷史模型；沒有歷史資料時使用基礎假設。',
+            advanced
+        );
+
+        createNumberField(
+            advanced,
+            'damage',
+            '手動有效傷害',
+            1, 1e9
+        );
+
+        createNumberField(
+            advanced,
+            'targets',
+            '平均攻擊目標數假設',
+            1, 100, 0.1
+        );
+
+        createNumberField(
+            advanced,
+            'uptime',
+            '有效戰鬥率假設 %',
+            1, 100
+        );
+
+        createNumberField(
+            advanced,
+            'attackType',
+            '攻擊模式（0 物理 / 1 魔法）',
+            0, 1
+        );
+
+        createNumberField(
+            advanced,
+            'int',
+            'INT 備用值',
+            0, 9999
+        );
+
+        createNumberField(
+            advanced,
+            'luk',
+            'LUK 備用值',
+            0, 9999
+        );
+
+        createNumberField(
+            advanced,
+            'hitOverride',
+            '命中率覆寫（-1 停用）',
+            -1, 100
+        );
+
+        const resetButton = element(
+            'button',
+            '恢復預設設定',
+            options
+        );
+
+        resetButton.onclick = () => {
+            if (!confirm('恢復預設設定？歷史資料不會刪除。')) {
+                return;
+            }
+
+            settings = defaultSettings(character);
+
+            saveSettings();
+
+            location.reload();
+        };
+
+        element(
+            'small',
+            '本工具僅讀取既有 API 回應，不發送額外遊戲請求，不操作角色。所有歷史資料儲存在本機 IndexedDB。',
+            panel
+        );
+
+        refreshCatalog();
+
+        dirty = true;
+        render();
+    }
+
+    function renderTabs() {
+        for (
+            const [key, button]
+            of Object.entries(fields.tabButtons)
+        ) {
+            button.classList.toggle(
+                'active',
+                key === activeTab
+            );
+
+            fields.panels[key].hidden =
+                key !== activeTab;
+        }
+    }
+
+    function renderSmart(analysis) {
+        setTableHeader(
+            'smart',
+            [
+                '排名 / 地圖',
+                'EXP/h',
+                '來源',
+                '命中率',
+                '升級時間'
+            ]
+        );
+
+        if (!analysis) {
+            fields.bestMap.textContent =
+                '等待角色或圖鑑資料';
+
+            fields.bestRate.textContent = '—';
+            fields.bestDetail.textContent = '';
+            fields.bestMeasured.textContent = '';
+            fields.modelInfo.textContent = '';
+
+            return;
+        }
+
+        const best = analysis.recommendations[0];
+
+        const current = analysis.recommendations.find(
+            item =>
+                String(item.id) ===
+                String(character?.map)
+        );
+
+        const bestMeasured = analysis.actualGroups[0];
+
+        if (best) {
+            fields.bestMap.textContent =
+                best.name;
+
+            fields.bestRate.textContent =
+                `${fmt(best.rate)} EXP/h`;
+
+            const improvement =
+                current && positive(current.rate)
+                    ? (best.rate / current.rate - 1) * 100
+                    : null;
+
+            const rangeText =
+                best.range &&
+                best.source !== '實測'
+                    ? `\n未修正模型範圍：${fmt(best.range.low)} - ${fmt(best.range.high)} EXP/h`
+                    : '';
+
+            fields.bestDetail.textContent =
+                `來源：${best.source}
+擊殺修正：${best.correction.killCorrection.factor.toFixed(2)} / 經驗修正：${best.correction.xpCorrection.factor.toFixed(2)}
+預估 Kills/h：${fmt(best.adjustedKills)} / EXP/kill：${best.adjustedXpPerKill.toFixed(1)}
+最低預估命中率：${(best.descriptor.minHitRate * 100).toFixed(1)}%
+最高怪物等級：Lv.${best.descriptor.maxLevel}
+相較目前地圖：${finite(improvement) ? improvement.toFixed(2) + '%' : '—'}
+預計升級時間：${etaText(settings.remainingXp, best.rate)}${rangeText}`;
+        } else {
+            fields.bestMap.textContent =
+                '沒有符合條件的地圖';
+
+            fields.bestRate.textContent = '—';
+
+            fields.bestDetail.textContent =
+                '請檢查命中率、等級差或圖鑑資料。';
+        }
+
+        fields.bestMeasured.textContent =
+            bestMeasured
+                ? `已測試最佳地圖：${mapName(bestMeasured.map)}
+歷史實測：${fmt(bestMeasured.expPerHour)} EXP/h
+有效採樣：${durationText(bestMeasured.durationMs)}`
+                : '目前角色能力尚無歷史實測資料。';
+
+        const model = analysis.model;
+        const ownRecords = characterRecords();
+        const accuracy = accuracySummary(ownRecords);
+
+        fields.modelInfo.textContent =
+            `品質排除：${ownRecords.filter(r=>!usableRecord(r)).length} 筆（保留原始紀錄）
+歷史校正 MAPE：${accuracy.mape === null ? "—" : (accuracy.mape*100).toFixed(2)+"%"}（${accuracy.count} 筆，跨版本）
+模型來源：${model.source}
+校正資料：${model.calibrationMode}
+校正地圖：${model.trainingMaps} 張
+校正時間：${durationText(model.trainingMs)}
+模型傷害參數：${fmt(model.damage)}
+有效目標係數：${model.effectiveTargets.toFixed(2)}
+符合條件：${analysis.eligibleMaps} / ${analysis.totalMaps} 張地圖
+傷害與有效目標係數為模型擬合值，非實測傷害。
+探索推薦（未滿採樣門檻；陌生地圖不套用其他地圖偏差）：${analysis.exploration.map(r => `${r.name} ${fmt(r.rate)} EXP/h`).join("；") || "無"}`;
+
+        for (
+            const [index, item]
+            of analysis.recommendations
+                .slice(0, 15)
+                .entries()
+        ) {
+            const isCurrent =
+                String(item.id) ===
+                String(character?.map);
+
+            const row = addRow(
+                'smart',
+                [
+                    `${index + 1}. ${item.name}${isCurrent ? '（目前）' : ''}`,
+                    fmt(item.rate),
+                    item.source,
+                    `${(item.descriptor.minHitRate * 100).toFixed(0)}%`,
+                    etaText(settings.remainingXp, item.rate)
+                ],
+                isCurrent
+            );
+
+            row.title =
+                `怪物最高等級：Lv.${item.descriptor.maxLevel}\n` +
+                `平均怪物 HP：${fmt(item.descriptor.averageHp)}\n` +
+                `平均怪物 EXP：${fmt(item.descriptor.averageXp)}\n` +
+                `怪物數量：${item.descriptor.totalCount}\n` +
+                `理論預估：${fmt(item.prediction.expPerHour)} EXP/h\n` +
+                `地圖專屬修正後：${fmt(item.adjusted)} EXP/h（${item.correction.neighbors} 張）\n` +
+                `實測效率：${fmt(item.actual?.expPerHour)} EXP/h\n` +
+                `實測時間：${durationText(item.actual?.durationMs || 0)}\n` +
+                `重生上限：${fmt(item.descriptor.respawnCap)} EXP/h\n` +
+                `瓶頸：${item.prediction.bottleneck}\n` +
+                `採樣評級：${item.confidence}`;
+        }
+    }
+
+    function renderActual(groups) {
+        setTableHeader(
+            'actual',
+            [
+                '地圖',
+                'EXP/h',
+                'Kills/h',
+                '時間',
+                '樣本'
+            ]
+        );
+
+        fields.actualInfo.textContent =
+            '僅比較相同角色能力的實測樣本。';
+
+        if (!groups.length) {
+            addRow(
+                'actual',
+                [
+                    '等待有效樣本',
+                    '—', '—', '—', '—'
+                ]
+            );
+
+            return;
+        }
+
+        for (const item of groups.slice(0, 30)) {
+            addRow(
+                'actual',
+                [
+                    mapName(item.map),
+                    fmt(item.expPerHour),
+                    fmt(item.killsPerHour),
+                    durationText(item.durationMs),
+                    item.count
+                ],
+                String(item.map) ===
+                String(character?.map)
+            );
+        }
+    }
+
+    function renderEstimate(analysis) {
+        setTableHeader(
+            'estimate',
+            [
+                '地圖',
+                '預估 EXP/h',
+                '重生上限',
+                '瓶頸'
+            ]
+        );
+
+        if (!analysis) {
+            fields.estimateInfo.textContent =
+                '等待有效角色及圖鑑資料。';
+
+            return;
+        }
+
+        fields.estimateInfo.textContent =
+            `模型來源：${analysis.model.source}
+本頁僅顯示模型預測，不以實測值覆蓋。`;
+
+        for (
+            const item
+            of analysis.theoretical.slice(0, 20)
+        ) {
+            addRow(
+                'estimate',
+                [
+                    item.name,
+                    fmt(item.prediction.expPerHour),
+                    fmt(item.prediction.respawnCap),
+                    item.prediction.bottleneck
+                ],
+                String(item.id) ===
+                String(character?.map)
+            );
+        }
+    }
+
+    function renderHistory() {
+        setTableHeader(
+            'history',
+            [
+                '地圖 / 等級',
+                'EXP/h',
+                '時間',
+                '預測誤差'
+            ]
+        );
+
+        const own = characterRecords();
+        const recent = [...own]
+            .sort(
+                (a, b) => b.createdAt - a.createdAt
+            )
+            .slice(0, 50);
+
+        fields.historyInfo.textContent =
+            `目前角色歷史樣本：${own.length} 筆
+顯示最近 ${recent.length} 筆
+V1.3.0 / V1.4.0 舊樣本均可保留。`;
+
+        for (const record of recent) {
+            const error = finite(
+                record.predictionErrorPercent
+            )
+                ? record.predictionErrorPercent
+                    .toFixed(1) + '%'
+                : '—';
+
+            const row = addRow(
+                'history',
+                [
+                    `${mapName(record.map)} Lv.${record.level}${usableRecord(record) ? "" : " [排除]"}`,
+                    fmt(record.expPerHour),
+                    durationText(record.durationMs),
+                    error
+                ]
+            );
+
+            row.title =
+                `品質：${sampleQuality(record).status} / ${sampleQuality(record).reason}\n` +
+                `日期：${new Date(record.createdAt).toLocaleString('zh-TW')}\n` +
+                `攻擊：${record.attackMin} - ${record.attackMax}\n` +
+                `經驗：${fmt(record.xp)}\n` +
+                `擊殺：${fmt(record.kills)}\n` +
+                `API 回應數：${fmt(record.diagnostics?.apiResponseCount)}\n` +
+                `最大回應間隔：${fmt(record.diagnostics?.maxResponseIntervalMs)} ms\n` +
+                `長時間樣本：${record.diagnostics?.longSample ? '是' : '否或未知'}\n` +
+                `原始預測：${fmt(record.prediction?.estimatedExpPerHour)} EXP/h`;
+        }
+    }
+
+    function render() {
+        if (!root || !dirty) {
+            return;
+        }
+
+        dirty = false;
+
+        renderTabs();
+
+        const c = character;
+
+        const abilities = c?.abilities || {};
+
+        fields.status.textContent = c
+            ? `${c.job || '未知職業'} Lv.${c.lv}
+目前地圖：${mapName(c.map)}
+面板攻擊：${abilities.attackMin ?? '—'} - ${abilities.attackMax ?? '—'}
+角色命中：${abilities.accuracy ?? '—'}
+攻擊間隔：${c.attackInterval} ms
+已觀察 API：${observed} 筆
+圖鑑：${catalog ? `${catalog.maps.length} 張地圖 / ${catalog.mobs.length} 種怪物` : '等待載入'}`
+            : '等待角色資料，請正常遊玩或重新整理頁面。';
+
+        fields.storage.textContent =
+            `資料庫：${storageStatus} | 歷史樣本：${history.length} 筆`;
+
+        fields.storage.style.color =
+            storageStatus === 'Ready'
+                ? '#77d6a7'
+                : '#e4c078';
+
+        const live = getLiveMetrics();
+
+        const analysis = buildAnalysis(c);
+        const groups = aggregateHistory(currentHistory(c));
+        const completed = groups.filter(g => g.durationMs >= 300000).length;
+        const credit = groups.map(g => Math.min(g.durationMs, 300000))
+            .sort((a,b) => b-a).slice(0,3).reduce((a,b) => a+b,0);
+        const progress = Math.min(100, credit / 900000 * 100);
+        fields.manager.textContent = c ? `角色：${c.name ?? c.job} Lv.${c.lv}\n攻擊模式：${settings.attackType ? '魔法' : '物理'}\n角色歷史：${characterRecords().length} 筆 | 採樣權限：${lockState}\n目前能力校正：${progress.toFixed(1)}% | 完成地圖：${Math.min(completed,3)}/3\n有效校正時間：${durationText(credit)} / 00:15:00` : '等待角色 ID';
+        fields.calibrationBar.style.width = `${progress}%`;
+        const measured = new Map(groups.map(g => [String(g.map), g.durationMs]));
+        const next = analysis?.recommendations.find(r => (measured.get(String(r.id)) || 0) < 300000);
+        fields.nextMap.textContent = completed >= 3 ? '初始校正目標完成' : next ? `下一張建議測試：${next.name}\n預估 ${fmt(next.rate)} EXP/h | 尚需 ${durationText(300000 - (measured.get(String(next.id)) || 0))}` : '等待候選地圖';
+
+        const current = analysis?.recommendations.find(
+            item =>
+                String(item.id) ===
+                String(c?.map)
+        );
+
+        const actualGroups =
+            analysis?.actualGroups ||
+            aggregateHistory(currentHistory(c));
+
+        const historical = actualGroups.find(
+            item =>
+                String(item.map) ===
+                String(c?.map)
+        );
+
+        fields.actualExp.textContent =
+            fmt(live.expPerHour);
+
+        fields.actualKills.textContent =
+            fmt(live.killsPerHour);
+
+        fields.activeTime.textContent =
+            durationText(live.duration);
+
+        fields.predictedExp.textContent =
+            fmt(current?.prediction.expPerHour);
+
+        fields.historicalExp.textContent =
+            fmt(historical?.expPerHour);
+
+        const etaRate =
+            live.duration >= SAMPLE_MS &&
+            positive(live.expPerHour)
+                ? live.expPerHour
+                : current?.rate;
+
+        fields.levelEta.textContent =
+            etaText(
+                settings.remainingXp,
+                etaRate
+            );
+
+        const pendingMs =
+            sampleStart && samplePrevious
+                ? Math.max(
+                    0,
+                    samplePrevious.activeMs -
+                    sampleStart.activeMs
+                )
+                : 0;
+
+        fields.progressBar.style.width =
+            `${clamp(pendingMs / SAMPLE_MS * 100, 0, 100)}%`;
+
+        fields.sampleStatus.textContent =
+            `自動採樣：${Math.floor(pendingMs / 1000)} / 60 秒 | 相同角色樣本：${currentHistory(c).length} 筆`;
+
+        if (activeTab === 'smart') {
+            renderSmart(analysis);
+        }
+
+        if (activeTab === 'actual') {
+            renderActual(actualGroups);
+        }
+
+        if (activeTab === 'estimate') {
+            renderEstimate(analysis);
+        }
+
+        if (activeTab === 'history') {
+            renderHistory();
+        }
+    }
+
+    function tick() {
+        try {
+            mount();
+
+            if (
+                Date.now() - lastCatalogRead >
+                15000
+            ) {
+                lastCatalogRead = Date.now();
+                refreshCatalog();
+            }
+
+            render();
+        } catch (error) {
+            console.error(
+                '[Maple Training] Render failed',
+                error
+            );
+        }
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener(
+            'DOMContentLoaded',
+            tick,
+            { once: true }
+        );
+    } else {
+        tick();
+    }
+
+    window.addEventListener('pagehide', releaseLock);
+    window.addEventListener('pageshow', event => {
+        if (event.persisted && activeCharacterId) acquireLock(activeCharacterId);
+    });
+    setInterval(() => {
+        if (activeCharacterId && lockState === 'Busy') acquireLock(activeCharacterId);
+    }, 5000);
+    setInterval(tick, 2000);
+
+    console.info(
+        `[Maple Training] V${VERSION} initialized`
+    );
+})();
