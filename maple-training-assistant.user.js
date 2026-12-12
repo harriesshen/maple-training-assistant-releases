@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         楓葉練功分析助手
 // @namespace    local.maple.training
-// @version      1.8.0
+// @version      1.9.0
 // @description  Adaptive training recommendation and persistent combat analytics
 // @match        https://play.szg08.com/game/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.8.0';
+    const VERSION = '1.9.0';
     const SAMPLE_MS = 60000;
     const HOUR_MS = 3600000;
     const DB_NAME = 'maple-training-history';
@@ -44,6 +44,8 @@
     let lockGeneration = 0;
     let requestSequence = 0;
     let acceptedSequence = 0;
+    let latestIngestSequence = 0;
+    const syncClocks = new Map();
     let panelOpen = false;
     const channel = typeof BroadcastChannel === 'function'
         ? new BroadcastChannel('maple-training-history-v141') : null;
@@ -245,8 +247,308 @@
             attackInterval: c.attackInterval ?? null,
             stats: c.stats ?? null,
             attackSkill: c.attackSkill ?? null,
-            skills: c.skills ?? null
+            skills: c.skills ?? null,
+            ...(c.equipment != null ? { equipment: c.equipment } : {})
         }));
+    }
+
+    function energyConfiguration(value) {
+        const { attackMin, attackMax, accuracy, ...configuration } = value;
+        return JSON.stringify(stableValue(configuration));
+    }
+
+    const TRACKED_BUFFS = ['物攻藥水', '衝鋒', '極速指虎', '蓄能激發'];
+
+    function readBuffPanel() {
+        if (document.hidden || typeof document.querySelector !== 'function') return null;
+        const panel = document.querySelector('#activeBuffs');
+        if (!panel || panel.isConnected === false || panel.hidden ||
+            panel.getAttribute('aria-hidden') === 'true') return null;
+        const list = panel.querySelector('.active-buff-list');
+        if (!list) return null;
+        const buffs = {};
+        const otherBuffs = [];
+        for (const item of list.querySelectorAll(':scope > .active-buff')) {
+            const labels = Array.from(item.children).filter(child => child.tagName === 'SPAN' &&
+                !child.classList.contains('active-buff-time'));
+            if (labels.length !== 1) return null;
+            const name = labels[0].textContent?.trim();
+            if (!name) return null;
+            const description = (item.getAttribute('title') || name).replace(/ · 剩餘 .*$/, '').trim();
+            if (TRACKED_BUFFS.includes(name)) {
+                if (Object.prototype.hasOwnProperty.call(buffs, name)) return null;
+                buffs[name] = description;
+            } else otherBuffs.push([name, description]);
+        }
+        return { buffs: stableValue(buffs), otherBuffs: JSON.stringify(otherBuffs.sort()), source: 'activeBuffs-names' };
+    }
+
+    function plainRecord(value) {
+        return value !== null && typeof value === 'object' && !Array.isArray(value);
+    }
+
+    function syncEquipment(data) {
+        const c = data.character;
+        if (Object.prototype.hasOwnProperty.call(data, 'viewDelta')) {
+            const delta = data.viewDelta;
+            if (typeof c.id !== 'string' || !c.id.trim() || !delta || delta.version !== 1 || delta.characterId !== c.id ||
+                typeof delta.parts?.gear !== 'string' || !delta.parts.gear.trim()) return null;
+            return { source: 'viewDelta.parts.gear', version: 1, token: delta.parts.gear };
+        }
+        return plainRecord(c.equipment) ? c.equipment : null;
+    }
+
+    function readSyncBuffs(data) {
+        const c = data.character;
+        const owns = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+        if (!owns(data, 'serverTime') && !['energyUntil', 'buffs', 'buffLevels', 'itemBuffs']
+            .some(key => owns(c, key))) return undefined;
+        const clock = data.serverTime;
+        if (typeof c.id !== 'string' || !c.id.trim() || !positive(clock) || !['skills', 'buffs', 'buffLevels', 'buffMeta', 'itemBuffs', 'receivedBuffs', 'diseases']
+            .every(key => plainRecord(c[key])) || Object.keys(c.receivedBuffs).length) return null;
+        if (owns(data, 'viewDelta') && !syncEquipment(data)) return null;
+        const expires = value => finite(value) && value >= 0;
+        const level = c.skills.ms5110001 ?? 0;
+        if (!Number.isInteger(level) || level < 0 || !expires(c.energyUntil) ||
+            (!level && c.energyUntil > clock)) return null;
+        const buffs = {};
+        const other = [];
+        const untilByName = Object.fromEntries(TRACKED_BUFFS.map(name => [name, 0]));
+        untilByName['蓄能激發'] = c.energyUntil;
+        if (level > 0 && c.energyUntil > clock) buffs['蓄能激發'] = JSON.stringify({ skillId: 'ms5110001', level });
+        const skillNames = { ms5001005: '衝鋒', ms5101006: '極速指虎' };
+        for (const [id, until] of Object.entries(c.buffs)) {
+            if (!expires(until)) return null;
+            const name = Object.prototype.hasOwnProperty.call(skillNames, id) ? skillNames[id] : null;
+            if (name) untilByName[name] = until;
+            if (until <= clock) continue;
+            const buffLevel = c.buffLevels[id];
+            const meta = c.buffMeta[id];
+            if (!Number.isInteger(buffLevel) || buffLevel <= 0 || !plainRecord(meta) ||
+                meta.skillId !== id || meta.until !== until || meta.target !== c.id ||
+                typeof meta.source !== 'string') return null;
+            const description = JSON.stringify(stableValue({ skillId: id, level: buffLevel,
+                effectClass: meta.effectClass ?? null, exclusiveGroup: meta.exclusiveGroup ?? null,
+                source: meta.source, target: meta.target, participationEffective: meta.participationEffective ?? null }));
+            if (name) buffs[name] = description;
+            else other.push(['skill:' + id, description]);
+        }
+        for (const [id, item] of Object.entries(c.itemBuffs)) {
+            if (!plainRecord(item) || !expires(item.until)) return null;
+            if (id === 'i2002004') untilByName['物攻藥水'] = item.until;
+            if (item.until <= clock) continue;
+            if (!plainRecord(item.effects) || !Object.values(item.effects).every(finite)) return null;
+            const description = JSON.stringify(stableValue({ itemId: id, effects: item.effects }));
+            if (id === 'i2002004') buffs['物攻藥水'] = description;
+            else other.push(['item:' + id, description]);
+        }
+        for (const [id, disease] of Object.entries(c.diseases)) {
+            if (!plainRecord(disease) || !expires(disease.until)) return null;
+            if (disease.until > clock) other.push(['disease:' + id,
+                JSON.stringify(stableValue({ value: disease.value ?? null, map: disease.map ?? null }))]);
+        }
+        const equipment = syncEquipment(data);
+        return {
+            observation: { buffs: stableValue(buffs), otherBuffs: JSON.stringify(other.sort()), source: 'game-sync-buffs' },
+            evidence: { serverTime: clock, characterId: c.id, energyLevel: level, untilByName,
+                gearToken: equipment?.source === 'viewDelta.parts.gear' ? equipment.token : null }
+        };
+    }
+
+    function validSyncEvidence(segment, signature) {
+        if (segment.observation.source !== 'game-sync-buffs') return true;
+        const evidence = segment.syncEvidence;
+        if (!evidence || !positive(evidence.serverTime) || evidence.characterId !== signature.id ||
+            !Number.isInteger(evidence.energyLevel) || evidence.energyLevel < 0 ||
+            evidence.energyLevel !== (signature.skills?.ms5110001 ?? 0) || !plainRecord(evidence.untilByName)) return false;
+        const equipment = signature.equipment;
+        const summarized = equipment?.source === 'viewDelta.parts.gear';
+        if (summarized && (equipment.version !== 1 || typeof equipment.token !== 'string' || !equipment.token.trim())) return false;
+        const token = summarized ? equipment.token : null;
+        if (evidence.gearToken !== token) return false;
+        return TRACKED_BUFFS.every(name => {
+            const until = evidence.untilByName[name];
+            if (!finite(until) || until < 0) return false;
+            const active = until > evidence.serverTime && (name !== '蓄能激發' || evidence.energyLevel > 0);
+            return active === Object.prototype.hasOwnProperty.call(segment.observation.buffs, name);
+        });
+    }
+
+    function confirmedEnergyPair(a, b, left, right) {
+        if (settings.attackType !== 0 || !a || !b ||
+            !['marauder', 'buccaneer'].includes(a.job) ||
+            !Number.isInteger(a.skills?.ms5110001) || a.skills.ms5110001 <= 0 ||
+            !a.equipment || typeof a.equipment !== 'object' ||
+            energyConfiguration(a) !== energyConfiguration(b)) return false;
+        if (!left || !right || left.source !== 'activeBuffs-name' || right.source !== left.source ||
+            typeof left.active !== 'boolean' || typeof right.active !== 'boolean' ||
+            left.active === right.active || typeof left.otherBuffs !== 'string' ||
+            left.otherBuffs !== right.otherBuffs) return false;
+        return [a, b].every(state => positive(state.attackMin) && positive(state.attackMax) &&
+            state.attackMax >= state.attackMin && positive(state.accuracy));
+    }
+
+    function energyRecordMatches(record, current) {
+        const old = parseSignature(record);
+        if (!old || !Array.isArray(record.energyStates) || record.energyStates.length !== 2 ||
+            !Array.isArray(record.energyEvidence) || record.energyEvidence.length !== 2) return false;
+        const states = record.energyStates.map(signature => parseSignature({ signature }));
+        const [a, b] = states;
+        const [left, right] = record.energyEvidence;
+        if (left?.signature !== record.energyStates[0] || right?.signature !== record.energyStates[1] ||
+            !confirmedEnergyPair(a, b, left, right) ||
+            energyConfiguration(old) !== energyConfiguration(a)) return false;
+        const fields = ['attackMin', 'attackMax', 'accuracy'];
+        const axis = fields.find(key => a[key] !== b[key]);
+        if (!axis) return false;
+        const weight = (old[axis] - a[axis]) / (b[axis] - a[axis]);
+        if (!finite(weight) || weight < 0 || weight > 1 || fields.some(key => !finite(old[key]) ||
+            Math.abs(old[key] - (a[key] + weight * (b[key] - a[key]))) > 1e-6)) return false;
+        const key = JSON.stringify(stableValue(current));
+        return states.some(state => JSON.stringify(stableValue(state)) === key);
+    }
+
+    function buffConfiguration(value) {
+        const { attackMin, attackMax, accuracy, attackInterval, ...configuration } = value;
+        return JSON.stringify(stableValue(configuration));
+    }
+
+    function validBuffObservation(observation) {
+        if (!observation || !['activeBuffs-names', 'game-sync-buffs'].includes(observation.source) || !observation.buffs ||
+            typeof observation.buffs !== 'object' || Array.isArray(observation.buffs) ||
+            Object.entries(observation.buffs).some(([name, description]) => !TRACKED_BUFFS.includes(name) ||
+                typeof description !== 'string' || !description.trim())) return false;
+        try {
+            const other = JSON.parse(observation.otherBuffs);
+            return Array.isArray(other) && other.every(item => Array.isArray(item) && item.length === 2 &&
+                item.every(value => typeof value === 'string' && value.length));
+        } catch { return false; }
+    }
+
+    function validBuffSignature(value) {
+        return value && positive(value.attackInterval) && finite(value.accuracy) && value.accuracy >= 0 &&
+            ((positive(value.attackMin) && positive(value.attackMax) && value.attackMax >= value.attackMin) ||
+                positive(value.magicAttack));
+    }
+
+    function confirmedBuffPair(a, b, left, right) {
+        if (!validBuffSignature(a) || !validBuffSignature(b) || !validBuffObservation(left) ||
+            !validBuffObservation(right) || !a.equipment || typeof a.equipment !== 'object' ||
+            buffConfiguration(a) !== buffConfiguration(b) || left.source !== right.source ||
+            left.otherBuffs !== right.otherBuffs) return false;
+        const changed = TRACKED_BUFFS.filter(name => left.buffs[name] !== right.buffs[name]);
+        if (!changed.length) return false;
+        if (changed.includes('蓄能激發') && (!Number.isInteger(a.skills?.ms5110001) || a.skills.ms5110001 <= 0)) return false;
+        if (a.attackInterval !== b.attackInterval && !changed.includes('極速指虎')) return false;
+        if (['attackMin', 'attackMax', 'accuracy'].some(key => a[key] !== b[key]) &&
+            !changed.some(name => ['物攻藥水', '衝鋒', '蓄能激發'].includes(name))) return false;
+        return true;
+    }
+
+    function sameSamplingState(a, b) {
+        const left = a.buffObservation;
+        const right = b.buffObservation;
+        if (a.key === b.key && JSON.stringify(left) === JSON.stringify(right)) return true;
+        return a.attackType === b.attackType && a.map === b.map &&
+            a.sessionStartedAt === b.sessionStartedAt &&
+            confirmedBuffPair(parseSignature(a), parseSignature(b), left, right);
+    }
+
+    function validatedBuffSegments(record) {
+        const segments = record?.buffSegments;
+        if (!Array.isArray(segments) || !segments.length || segments.length > 256 ||
+            !positive(record.durationMs) || segments[0]?.signature !== record.signature) return null;
+        let total = 0;
+        let previous = null;
+        const seen = new Map();
+        for (let index = 0; index < segments.length; index++) {
+            const segment = segments[index];
+            const state = parseSignature(segment);
+            if (!segment || !validBuffSignature(state) || !validBuffObservation(segment.observation) ||
+                !validSyncEvidence(segment, state) ||
+                !finite(segment.startActiveMs) || segment.startActiveMs < 0 || !finite(segment.endActiveMs) ||
+                !finite(segment.durationMs) || segment.durationMs < 0 ||
+                segment.endActiveMs - segment.startActiveMs !== segment.durationMs) return null;
+            const observation = JSON.stringify(stableValue(segment.observation));
+            if (seen.has(observation) && seen.get(observation) !== segment.signature) return null;
+            seen.set(observation, segment.signature);
+            if (previous && (previous.endActiveMs !== segment.startActiveMs ||
+                !confirmedBuffPair(parseSignature(previous), state, previous.observation, segment.observation))) return null;
+            previous = segment;
+            total += segment.durationMs;
+        }
+        if (Math.abs(total - record.durationMs) > 1e-6 ||
+            (finite(record.counters?.startActiveMs) && record.counters.startActiveMs !== segments[0].startActiveMs) ||
+            (finite(record.counters?.endActiveMs) && record.counters.endActiveMs !== segments.at(-1).endActiveMs)) return null;
+        return segments;
+    }
+
+    function buffRecordMatches(record, current) {
+        const segments = validatedBuffSegments(record);
+        const key = JSON.stringify(stableValue(current));
+        return !!segments && segments.some(segment => segment.signature === key);
+    }
+
+    function historyBucketKey(record) {
+        return JSON.stringify([record.signature, record.map,
+            record.buffSegments?.map(segment => [segment.signature, segment.durationMs])]);
+    }
+
+    function combatParts(record, current) {
+        if (!record || typeof record !== 'object') return [];
+        const segmented = Object.prototype.hasOwnProperty.call(record, 'buffSegments');
+        const segments = segmented ? validatedBuffSegments(record) : [record];
+        if (!segments) return [];
+        const parts = [];
+        for (const segment of segments) {
+            if (segment.durationMs === 0) continue;
+            const old = historicalCharacter(segment, current || {});
+            const map = catalogIndex.get(String(record.map));
+            const descriptor = old && map && describeMap(map, old, false);
+            if (!descriptor) return [];
+            parts.push({ character: old, descriptor, durationMs: segment.durationMs });
+        }
+        return parts;
+    }
+
+    function predictCombatParts(parts, damageFactor, effectiveTargets) {
+        if (!parts.length) return null;
+        const predictions = parts.map(part => ({ ...part, prediction: predictMap(part.descriptor,
+            part.character, { damage: averageAttack(part.character) * damageFactor, effectiveTargets }) }));
+        if (predictions.some(part => !part.prediction || !positive(part.prediction.expPerHour))) return null;
+        if (predictions.length === 1) return predictions[0].prediction;
+        const duration = parts.reduce((sum, part) => sum + part.durationMs, 0);
+        return Object.fromEntries(['expPerHour', 'killsPerHour', 'respawnCap'].map(key => [key,
+            predictions.reduce((sum, part) => sum + part.prediction[key] * part.durationMs, 0) / duration]));
+    }
+
+    function combineSegmentForecasts(segments) {
+        const timed = segments.filter(segment => segment.durationMs > 0);
+        const duration = timed.reduce((sum, segment) => sum + segment.durationMs, 0);
+        if (!duration) return null;
+        const forecast = { forecastScope: 'observed-segments' };
+        for (const key of ['estimatedExpPerHour', 'estimatedKillsPerHour', 'correctedExpPerHour',
+            'correctedKillsPerHour', 'respawnCapExpPerHour']) {
+            forecast[key] = timed.every(segment => finite(segment.prediction?.[key]) && segment.prediction[key] >= 0)
+                ? timed.reduce((sum, segment) => sum + segment.prediction[key] * segment.durationMs, 0) / duration : null;
+        }
+        forecast.correctedXpPerKill = positive(forecast.correctedKillsPerHour) && finite(forecast.correctedExpPerHour)
+            ? forecast.correctedExpPerHour / forecast.correctedKillsPerHour : null;
+        return forecast;
+    }
+
+    function forecastSegments(record) {
+        const segments = validatedBuffSegments(record);
+        if (!segments) return null;
+        return combineSegmentForecasts(segments.map(segment => ({ durationMs: segment.durationMs,
+            prediction: segment.durationMs > 0
+                ? predictionSnapshot({ ...historicalCharacter(segment, {}), map: record.map }) : null })));
+    }
+
+    function makeBuffSegment(snapshot, prediction) {
+        return { signature: snapshot.signature, observation: snapshot.buffObservation,
+            startActiveMs: snapshot.activeMs, endActiveMs: snapshot.activeMs, durationMs: 0, prediction,
+            ...(snapshot.syncEvidence ? { syncEvidence: snapshot.syncEvidence } : {}) };
     }
 
     function parseSignature(record) {
@@ -922,12 +1224,14 @@
     function currentHistory(c) {
         if (!c) return [];
         const signature = characterSignature(c);
-        const legacySignature = JSON.parse(signature);
+        const currentSignature = JSON.parse(signature);
+        const legacySignature = { ...currentSignature };
         legacySignature.magicAttack = null;
         const legacyKey = JSON.stringify(stableValue(legacySignature));
         return characterRecords(characterId(c)).filter(record => {
             if (!usableRecord(record) || recordAttackType(record) !== settings.attackType) return false;
-            if (record.signature === signature) return true;
+            if (Object.prototype.hasOwnProperty.call(record, 'buffSegments')) return buffRecordMatches(record, currentSignature);
+            if (record.signature === signature || energyRecordMatches(record, currentSignature)) return true;
             const old = parseSignature(record);
             // Legacy measurements remain visible, but unknown magic cannot train the model.
             return settings.attackType === 1 && old && old.magicAttack == null &&
@@ -936,6 +1240,7 @@
     }
 
     function comparableHistory(c) {
+        const currentSignature = c ? JSON.parse(characterSignature(c)) : null;
         const exact = currentHistory(c);
 
         const exactDuration = exact.reduce(
@@ -949,6 +1254,8 @@
                 return false;
             }
 
+            if (Object.prototype.hasOwnProperty.call(record, 'buffSegments')) return buffRecordMatches(record, currentSignature);
+            if (energyRecordMatches(record, currentSignature)) return true;
             const old = parseSignature(record);
 
             if (!old) {
@@ -1033,6 +1340,7 @@
             attackInterval: old.attackInterval,
             stats: old.stats || current.stats,
             skills: old.skills,
+            ...(old.equipment != null ? { equipment: old.equipment } : {}),
 
             abilities: {
                 attackMin: old.attackMin,
@@ -1047,10 +1355,7 @@
         const groups = new Map();
 
         for (const record of records) {
-            const key = JSON.stringify([
-                record.signature,
-                record.map
-            ]);
+            const key = historyBucketKey(record);
 
             if (!groups.has(key)) {
                 groups.set(key, []);
@@ -1101,6 +1406,7 @@
             training.push({
                 character: oldCharacter,
                 descriptor,
+                parts: combatParts(record, c),
                 actual: aggregate.expPerHour,
                 actualKills: aggregate.killsPerHour,
                 durationMs: aggregate.durationMs,
@@ -1179,19 +1485,7 @@
                 let valid = true;
 
                 for (const item of training) {
-                    const model = {
-                        damage:
-                            averageAttack(item.character) *
-                            damageFactor,
-
-                        effectiveTargets
-                    };
-
-                    const prediction = predictMap(
-                        item.descriptor,
-                        item.character,
-                        model
-                    );
+                    const prediction = predictCombatParts(item.parts, damageFactor, effectiveTargets);
 
                     if (
                         !prediction ||
@@ -1413,7 +1707,7 @@
         const comparable = comparableHistory(c).records;
         const buckets = new Map();
         for (const record of comparable) {
-            const key = JSON.stringify([record.signature, record.map]);
+            const key = historyBucketKey(record);
             if (!buckets.has(key)) buckets.set(key, []);
             buckets.get(key).push(record);
         }
@@ -1422,7 +1716,7 @@
             if (!group) return [];
             const old = historicalCharacter(records[0], c);
             const d = old && describeMap(catalogIndex.get(String(group.map)) || {}, old, false);
-            const p = d && predictMap(d, old, {damage: averageAttack(old) * (model.damageFactor || 2), effectiveTargets: model.effectiveTargets});
+            const p = d && predictCombatParts(combatParts(records[0], c), model.damageFactor || 2, model.effectiveTargets);
             if (!p || !positive(p.killsPerHour) || !positive(p.expPerHour)) return [];
             const weight = Math.min(group.durationMs / SAMPLE_MS, 20) * abilityWeight(old,c);
             return [{id:d.id, weight, killRatio: positive(group.killsPerHour) ? clamp(group.killsPerHour/p.killsPerHour,0.2,3) : null,
@@ -1561,7 +1855,7 @@
         return analysisCache;
     }
 
-    function makeSnapshot(c) {
+    function makeSnapshot(c, buffObservation = null, syncEvidence = null) {
         const report = c?.sessionReport;
 
         if (
@@ -1587,6 +1881,8 @@
             ]),
 
             signature,
+            buffObservation,
+            syncEvidence,
             attackType: settings.attackType,
             characterId: c.id ?? c.name ?? null,
             job: c.job ?? null,
@@ -1698,19 +1994,12 @@
     function resetSampling(snapshot = null, c = null) {
         sampleStart = snapshot;
         samplePrevious = snapshot;
-
-        sampleDiagnostics = snapshot
-            ? {
-                responseCount: 1,
-                intervalCount: 0,
-                intervalTotalMs: 0,
-                maxIntervalMs: 0,
-                hiddenObserved: document.hidden,
-                prediction: c
-                    ? predictionSnapshot(c)
-                    : null
-            }
-            : null;
+        const prediction = snapshot && c ? predictionSnapshot(c) : null;
+        sampleDiagnostics = snapshot ? {
+            segments: [makeBuffSegment(snapshot, prediction)],
+            responseCount: 1, intervalCount: 0, intervalTotalMs: 0, maxIntervalMs: 0,
+            hiddenObserved: document.hidden, prediction
+        } : null;
     }
 
     function counterReset(current, previous) {
@@ -1735,7 +2024,13 @@
             !sampleStart ||
             !samplePrevious ||
             !sampleDiagnostics ||
-            sampleStart.key !== current.key ||
+            !sameSamplingState(samplePrevious, current) ||
+            (sampleDiagnostics.segments.length >= 256 &&
+                (samplePrevious.signature !== current.signature ||
+                    JSON.stringify(samplePrevious.buffObservation) !== JSON.stringify(current.buffObservation))) ||
+            sampleDiagnostics.segments.some(segment =>
+                JSON.stringify(segment.observation) === JSON.stringify(current.buffObservation) &&
+                segment.signature !== current.signature) ||
             counterReset(current, samplePrevious)
         ) {
             resetSampling(current, c);
@@ -1762,6 +2057,14 @@
             sampleDiagnostics.hiddenObserved ||
             document.hidden;
 
+        const elapsed = current.activeMs - samplePrevious.activeMs;
+        const segment = sampleDiagnostics.segments.at(-1);
+        segment.durationMs += elapsed;
+        segment.endActiveMs = current.activeMs;
+        if (segment.signature !== current.signature ||
+            JSON.stringify(segment.observation) !== JSON.stringify(current.buffObservation)) {
+            sampleDiagnostics.segments.push(makeBuffSegment(current, predictionSnapshot(c)));
+        }
         samplePrevious = current;
 
         const duration =
@@ -1792,11 +2095,13 @@
         const estimatedExp =
             prediction?.estimatedExpPerHour;
 
+        const segmented = sampleDiagnostics.segments.every(segment => validBuffObservation(segment.observation));
         const sample = {
-            schemaVersion: 5,
+            schemaVersion: segmented ? (sampleDiagnostics.segments[0].observation.source === 'game-sync-buffs' ? 9 : 8) : 5,
             scriptVersion: VERSION,
-
-            signature: current.signature,
+            signature: sampleStart.signature,
+            ...(segmented ? { buffSegments: sampleDiagnostics.segments.map(segment => ({ ...segment })),
+                segmentedPrediction: combineSegmentForecasts(sampleDiagnostics.segments) } : {}),
             characterId: current.characterId,
             job: current.job,
             level: current.level,
@@ -1817,12 +2122,12 @@
                       duration
                     : null,
 
-            attackMin: current.attackMin,
-            attackMax: current.attackMax,
-            accuracy: current.accuracy,
+            attackMin: sampleStart.attackMin,
+            attackMax: sampleStart.attackMax,
+            accuracy: sampleStart.accuracy,
             attackType: current.attackType,
-            magicAttack: current.magicAttack,
-            attackInterval: current.attackInterval,
+            magicAttack: sampleStart.magicAttack,
+            attackInterval: sampleStart.attackInterval,
 
             startedAt: sampleStart.capturedAt,
             createdAt: current.capturedAt,
@@ -1897,6 +2202,38 @@
     }
 
     function ingest(data, sequence) {
+        const c = data?.character;
+        if (!c || sequence <= latestIngestSequence || sequence <= acceptedSequence) return;
+        latestIngestSequence = sequence;
+        const sync = readSyncBuffs(data);
+        if (sync !== undefined) {
+            const clock = syncClocks.get(c.id);
+            if (positive(data.serverTime) && finite(clock) && data.serverTime < clock) return;
+            if (sync) syncClocks.set(c.id, data.serverTime);
+            const equipment = syncEquipment(data);
+            const normalized = { ...data, character: { ...c, equipment: equipment ?? undefined } };
+            finishIngest(normalized, sequence, sync?.observation ?? null, sync?.evidence ?? null);
+            return;
+        }
+        if (document.hidden || typeof window.requestAnimationFrame !== 'function') {
+            finishIngest(data, sequence);
+            return;
+        }
+        // Observe after rendering and discard callbacks superseded by a newer synchronization.
+        window.requestAnimationFrame(() => {
+            if (sequence !== latestIngestSequence) return;
+            const before = readBuffPanel();
+            window.requestAnimationFrame(() => {
+                if (sequence !== latestIngestSequence) return;
+                const after = readBuffPanel();
+                const observation = before && after && JSON.stringify(before) === JSON.stringify(after)
+                    ? after : null;
+                finishIngest(data, sequence, observation);
+            });
+        });
+    }
+
+    function finishIngest(data, sequence, buffObservation = null, syncEvidence = null) {
         if (sequence <= acceptedSequence) return;
         const c = data?.character;
         if (!c) return;
@@ -1908,13 +2245,17 @@
             !positive(c.attackInterval) ||
             !c.map
         ) {
+            first = null;
+            last = null;
+            resetSampling();
+            dirty = true;
             return;
         }
 
         character = c;
         observed++;
 
-        const snapshot = makeSnapshot(c);
+        const snapshot = makeSnapshot(c, buffObservation, syncEvidence);
 
         if (!snapshot) {
             first = null;
@@ -1927,7 +2268,7 @@
         if (
             !first ||
             !last ||
-            first.key !== snapshot.key ||
+            !sameSamplingState(last, snapshot) ||
             counterReset(snapshot, last)
         ) {
             first = snapshot;
