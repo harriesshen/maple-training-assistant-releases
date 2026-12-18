@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         楓葉練功分析助手
 // @namespace    local.maple.training
-// @version      1.9.0
+// @version      1.10.0
 // @description  Adaptive training recommendation and persistent combat analytics
 // @match        https://play.szg08.com/game/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.9.0';
+    const VERSION = '1.10.0';
     const SAMPLE_MS = 60000;
     const HOUR_MS = 3600000;
     const DB_NAME = 'maple-training-history';
@@ -76,6 +76,21 @@
     let analysisCacheKey = null;
 
     const fields = {};
+    const bossDeadlines = new Map();
+    const bossNativeButtons = new Map();
+    let bossSequence = 0;
+    let bossTravel = null;
+    let bossRoot = null;
+    let bossList = null;
+    let bossNotice = null;
+    let bossSummary = null;
+    let bossPopup = null;
+    let bossOpen = false;
+    let bossPosition = null;
+    let bossDrag = null;
+    let bossSuppressClick = false;
+    const BOSS_POSITION_KEY = 'maple-boss-position-v1';
+    let bossRenderKey = '';
 
     const fmt = n =>
         Number.isFinite(n)
@@ -784,6 +799,11 @@
         if (id === activeCharacterId) return id !== null;
         releaseLock();
         activeCharacterId = id;
+        bossDeadlines.clear();
+        bossNativeButtons.clear();
+        bossTravel = null;
+        bossSequence = 0;
+        bossRenderKey = '';
         character = null;
         first = last = null;
         settings = id ? loadSettings(c) : { ...DEFAULT_SETTINGS };
@@ -2239,6 +2259,7 @@
         if (!c) return;
         acceptedSequence = sequence;
         if (!switchCharacter(c)) return;
+        observeBossState(data, sequence);
 
         if (
             !c ||
@@ -2619,6 +2640,309 @@
             actions.append(button);
             refreshMarketButton(tooltip);
         }
+    }
+
+    function bossMaps() {
+        return (catalog?.maps || []).filter(map => !map.isTrial && map.bossSpawns?.length);
+    }
+
+    function observeBossState(data, sequence) {
+        if (characterId(data?.character) !== activeCharacterId || sequence <= bossSequence) return;
+        bossSequence = sequence;
+        if (bossTravel?.status === 'pending' && data.character.map === bossTravel.map) {
+            bossTravel.status = 'arrived';
+        }
+        if (!finite(data.serverTime) || data.serverTime < 0) return;
+        const hasTimers = data.bossTimers && typeof data.bossTimers === 'object' && !Array.isArray(data.bossTimers);
+        const options = Array.isArray(data.bossRespawns) ? data.bossRespawns : [];
+        for (const map of bossMaps()) {
+            for (const spawn of map.bossSpawns) {
+                const option = options.find(row => row?.mob === spawn.mobId && row.map === map.id);
+                if (!option && !hasTimers) continue;
+                const timer = hasTimers && Object.prototype.hasOwnProperty.call(data.bossTimers, spawn.mobId)
+                    ? data.bossTimers[spawn.mobId] : 0;
+                const deadline = option && option.deadline !== 0 ? option.deadline : timer;
+                bossDeadlines.set(`${map.id}:${spawn.mobId}`, {
+                    deadline: finite(deadline) && deadline >= 0 ? deadline : null,
+                    spawned: option?.spawned === true,
+                    serverTime: data.serverTime,
+                    receivedAt: performance.now()
+                });
+            }
+        }
+    }
+
+    function nativeBossMap(button) {
+        try {
+            const action = JSON.parse(button.dataset.action);
+            return action?.type === 'map' && Object.keys(action).length === 2 &&
+                typeof action.map === 'string' && bossMaps().some(map => map.id === action.map)
+                ? action.map : null;
+        } catch { return null; }
+    }
+
+    function captureBossTravelButtons() {
+        if (!activeCharacterId || typeof document.querySelectorAll !== 'function') return;
+        for (const button of document.querySelectorAll('.boss-destination button[data-action]')) {
+            const map = nativeBossMap(button);
+            if (map && typeof button.onclick === 'function') {
+                bossNativeButtons.set(map, { button, handler: button.onclick, characterId: activeCharacterId });
+            }
+        }
+    }
+
+    function bossAlerts() {
+        const now = performance.now();
+        if (bossTravel?.status === 'pending' && now - bossTravel.startedAt >= 10000) {
+            bossTravel.status = 'unconfirmed';
+        }
+        return bossMaps().flatMap(map => map.bossSpawns.map(spawn => {
+            const state = bossDeadlines.get(`${map.id}:${spawn.mobId}`);
+            const age = state ? Math.max(0, now - state.receivedAt) : 0;
+            const remainingSeconds = state && state.deadline !== null
+                ? Math.max(0, Math.ceil((state.deadline - state.serverTime - age) / 1000)) : null;
+            const validFor = state && !state.spawned ? Math.max(0, state.deadline - state.serverTime) + 120000 : 120000;
+            const status = !state || state.deadline === null ? 'unknown' : age > validFor ? 'stale'
+                : state.spawned ? 'spawned' : remainingSeconds > 0 ? 'waiting' : 'ready';
+            const native = bossNativeButtons.get(map.id);
+            return {
+                map: map.id, mob: spawn.mobId, mapName: map.name,
+                name: monsterIndex.get(String(spawn.mobId))?.name || spawn.mobId,
+                status, remainingSeconds,
+                estimatedReady: status === 'ready' && state.deadline > state.serverTime,
+                canTravel: (status === 'ready' || status === 'spawned') && character?.map !== map.id &&
+                    !document.getElementById?.('switching') &&
+                    bossTravel?.status !== 'pending' && native?.characterId === activeCharacterId &&
+                    !native.button.disabled && native.button.onclick === native.handler &&
+                    nativeBossMap(native.button) === map.id
+            };
+        }));
+    }
+
+    function travelToBoss(map, expectedCharacterId, event) {
+        event?.preventDefault();
+        event?.stopPropagation();
+        if (!event?.isTrusted || expectedCharacterId !== activeCharacterId ||
+            !bossAlerts().some(row => row.map === map && row.canTravel)) return false;
+        const native = bossNativeButtons.get(map);
+        bossTravel = { map, status: 'pending', startedAt: performance.now() };
+        try {
+            native.handler.call(native.button);
+            return true;
+        } catch {
+            bossTravel.status = 'failed';
+            return false;
+        }
+    }
+
+    function bossViewport() {
+        return { width: positive(window.innerWidth) ? window.innerWidth : 1024,
+            height: positive(window.innerHeight) ? window.innerHeight : 768 };
+    }
+
+    function layoutBossPopup() {
+        if (!bossOpen) return;
+        const viewport = bossViewport();
+        const width = Math.min(340, Math.max(0, viewport.width - 16));
+        const height = Math.min(bossPopup.getBoundingClientRect().height, Math.max(0, viewport.height - 16));
+        const below = bossPosition.y + 44;
+        const top = below + height <= viewport.height - 8 ? below :
+            clamp(bossPosition.y - height - 8, 8, Math.max(8, viewport.height - height - 8));
+        bossPopup.style.left = `${clamp(bossPosition.x, 8, Math.max(8, viewport.width - width - 8)) - bossPosition.x}px`;
+        bossPopup.style.top = `${top - bossPosition.y}px`;
+    }
+
+    function positionBossLauncher(position, persist = false) {
+        const viewport = bossViewport();
+        bossPosition = {
+            x: clamp(position.x, 8, Math.max(8, viewport.width - 84 - 8)),
+            y: clamp(position.y, 8, Math.max(8, viewport.height - 36 - 8))
+        };
+        bossRoot.host.style.left = `${bossPosition.x}px`;
+        bossRoot.host.style.top = `${bossPosition.y}px`;
+        layoutBossPopup();
+        if (persist) {
+            try { localStorage.setItem(BOSS_POSITION_KEY, JSON.stringify(bossPosition)); } catch {}
+        }
+    }
+
+    function setBossOpen(open) {
+        bossOpen = open;
+        bossSummary.setAttribute('aria-expanded', String(open));
+        bossPopup.hidden = !open;
+        bossList.hidden = bossNotice.hidden = !open;
+        layoutBossPopup();
+    }
+
+    function bindBossLauncher() {
+        bossSummary.onclick = event => {
+            const suppressed = bossSuppressClick && event.detail !== 0;
+            bossSuppressClick = false;
+            if (!suppressed) setBossOpen(!bossOpen);
+        };
+        bossSummary.onpointerdown = event => {
+            if (event.button !== 0 || event.isPrimary === false ||
+                !finite(event.clientX) || !finite(event.clientY)) return;
+            bossSuppressClick = false;
+            bossDrag = { id: event.pointerId, x: event.clientX, y: event.clientY,
+                start: { ...bossPosition }, moved: false };
+            bossSummary.setPointerCapture(event.pointerId);
+        };
+        bossSummary.onpointermove = event => {
+            if (!bossDrag || event.pointerId !== bossDrag.id ||
+                !finite(event.clientX) || !finite(event.clientY)) return;
+            const dx = event.clientX - bossDrag.x;
+            const dy = event.clientY - bossDrag.y;
+            if (!bossDrag.moved && Math.hypot(dx, dy) < 5) return;
+            bossDrag.moved = true;
+            event.preventDefault();
+            positionBossLauncher({ x: bossDrag.start.x + dx, y: bossDrag.start.y + dy });
+        };
+        const finish = (event, cancelled) => {
+            if (!bossDrag || event.pointerId !== bossDrag.id) return;
+            const drag = bossDrag;
+            bossDrag = null;
+            bossSuppressClick = drag.moved;
+            if (drag.moved) positionBossLauncher(cancelled ? drag.start : bossPosition, !cancelled);
+            if (!cancelled) bossSummary.releasePointerCapture(event.pointerId);
+        };
+        bossSummary.onpointerup = event => finish(event, false);
+        bossSummary.onpointercancel = event => finish(event, true);
+        bossSummary.onlostpointercapture = event => finish(event, true);
+        bossRoot.host.onkeydown = event => {
+            if (event.key !== 'Escape' || !bossOpen) return;
+            event.preventDefault();
+            event.stopPropagation();
+            setBossOpen(false);
+            bossSummary.focus();
+        };
+        window.addEventListener('resize', () => {
+            if (bossDrag) finish({ pointerId: bossDrag.id }, true);
+            positionBossLauncher(bossPosition, true);
+        });
+    }
+
+    function renderBossAlerts() {
+        captureBossTravelButtons();
+        if (!document.body || typeof document.body.attachShadow !== 'function' || !activeCharacterId) {
+            if (bossRoot) bossRoot.host.hidden = true;
+            return;
+        }
+        if (!bossRoot) {
+            const host = element('div', null, document.body);
+            host.id = 'maple-boss-alert';
+            host.style.cssText = 'position:fixed;z-index:2147483646;max-width:calc(100vw - 16px)';
+            bossRoot = host.attachShadow({ mode: 'closed' });
+            element('style', `
+                :host { all:initial; font:14px/1.5 system-ui,sans-serif; color:#e6edf5; }
+                * { box-sizing:border-box; }
+                .panel { position:absolute; display:flex; flex-direction:column; width:340px;
+                    max-width:calc(100vw - 16px); max-height:calc(100vh - 16px); background:#182331;
+                    border:1px solid #506176; border-radius:12px; box-shadow:0 8px 28px #0006; overflow:hidden; }
+                button { font:inherit; cursor:pointer; color:inherit; }
+                .launcher { display:flex; align-items:center; justify-content:center; width:84px; height:36px;
+                    max-width:calc(100vw - 16px); border:1px solid #6f8fab; border-radius:18px; background:#223347;
+                    font-weight:700; box-shadow:0 3px 12px #0005; touch-action:none; user-select:none; cursor:grab; }
+                .launcher:active { cursor:grabbing; }
+                .heading { display:flex; align-items:center; justify-content:space-between;
+                    padding:10px 14px; background:#223347; }
+                .close { border:1px solid #6f8fab; border-radius:6px; background:transparent; padding:2px 8px; }
+                .heading, .notice { flex-shrink:0; }
+                .notice { margin:0; padding:10px 14px; color:#b9c9dc; font-size:12px; max-height:35vh; overflow:auto; }
+                .list { min-height:0; max-height:min(50vh,400px); overflow:auto; }
+                article { padding:10px 14px; border-top:1px solid #344357; display:flex; align-items:center; gap:12px; }
+                article div { flex:1; min-width:0; }
+                strong, small { display:block; }
+                small { color:#b9c9dc; }
+                .ready strong, .spawned strong { color:#99e7b5; }
+                .waiting strong { color:#ffd48c; }
+                article button { border:1px solid #6f8fab; border-radius:7px; background:#294760; padding:6px 10px; }
+                button:disabled { opacity:.5; cursor:default; }
+                button:focus-visible { outline:2px solid #ffd48c; outline-offset:-3px; }
+                [hidden] { display:none !important; }
+            `, bossRoot);
+            bossSummary = element('button', 'BOSS', bossRoot);
+            bossSummary.className = 'launcher';
+            bossSummary.type = 'button';
+            bossSummary.title = '點擊查看 BOSS，拖曳調整位置';
+            bossSummary.setAttribute('aria-expanded', String(bossOpen));
+            bossSummary.setAttribute('aria-controls', 'boss-alert-list');
+            const panel = element('section', null, bossRoot);
+            bossPopup = panel;
+            panel.id = 'boss-alert-list';
+            panel.className = 'panel';
+            panel.setAttribute('aria-label', 'BOSS 提醒');
+            const heading = element('div', null, panel);
+            heading.className = 'heading';
+            element('b', 'BOSS 提醒', heading);
+            const close = element('button', '關閉', heading);
+            close.type = 'button';
+            close.className = 'close';
+            close.setAttribute('aria-label', '關閉 BOSS 列表');
+            close.onclick = () => { setBossOpen(false); bossSummary.focus(); };
+            bossNotice = element('p', null, panel);
+            bossNotice.className = 'notice';
+            bossNotice.setAttribute('role', 'status');
+            bossList = element('div', null, panel);
+            bossList.className = 'list';
+            const viewport = bossViewport();
+            let saved = null;
+            try { saved = JSON.parse(localStorage.getItem(BOSS_POSITION_KEY) || 'null'); } catch {}
+            positionBossLauncher(saved && finite(saved.x) && finite(saved.y)
+                ? saved : { x: viewport.width - 96, y: 76 });
+            setBossOpen(false);
+            bindBossLauncher();
+        }
+        bossRoot.host.hidden = false;
+        const rows = bossAlerts();
+        const ready = rows.filter(row => row.status === 'ready' || row.status === 'spawned').length;
+        const title = ready ? `BOSS · ${ready}` : 'BOSS';
+        if (bossSummary.textContent !== title) bossSummary.textContent = title;
+        bossSummary.setAttribute('aria-label', `BOSS 提醒，${ready} 隻可前往`);
+        const notices = {
+            pending: '已交給遊戲處理，請留意進圖確認視窗。',
+            arrived: '已抵達。是否開始掛機由你自行決定。',
+            unconfirmed: '尚未確認抵達，請查看遊戲提示；不會自動重試。',
+            failed: '前往未完成，請查看遊戲狀態後再試。'
+        };
+        const notice = notices[bossTravel?.status] || (!bossNativeButtons.size
+            ? '請先開啟一次遊戲地圖頁以啟用前往。倒數結束僅提醒。'
+            : '倒數結束僅提醒；手動按前往才會切圖。');
+        if (bossNotice.textContent !== notice) bossNotice.textContent = notice;
+        const key = JSON.stringify([activeCharacterId, rows]);
+        if (key === bossRenderKey) return;
+        bossRenderKey = key;
+        // Keep focused travel controls stable while only the countdown changes.
+        const keys = `${activeCharacterId}|${rows.map(row => `${row.map}:${row.mob}`).join('|')}`;
+        if (bossList.dataset.keys !== keys) {
+            bossList.replaceChildren();
+            bossList.dataset.keys = keys;
+            for (const row of rows) {
+                const article = element('article', null, bossList);
+                const content = element('div', null, article);
+                element('b', row.name, content);
+                element('small', row.mapName, content);
+                element('strong', null, content);
+                const button = element('button', '前往', article);
+                button.type = 'button';
+                const id = activeCharacterId;
+                button.onclick = event => { travelToBoss(row.map, id, event); renderBossAlerts(); };
+            }
+        }
+        rows.forEach((row, index) => {
+            const article = bossList.children[index];
+            article.className = row.status;
+            const labels = { unknown: '等待遊戲同步首領時間', stale: '時間資料已過期，請開啟地圖頁更新',
+                ready: '可挑戰', spawned: '首領已重生' };
+            const label = row.estimatedReady ? '倒數已到，請前往確認' : labels[row.status] ||
+                `剩餘 ${Math.floor(row.remainingSeconds / 60)} 分 ${row.remainingSeconds % 60} 秒`;
+            const status = article.querySelector('strong');
+            if (status.textContent !== label) status.textContent = label;
+            const button = article.querySelector('button');
+            button.disabled = !row.canTravel;
+            button.title = row.canTravel ? `前往${row.mapName}` : '等待首領時間、原遊戲按鈕或前往結果';
+        });
+        layoutBossPopup();
     }
 
     const originalFetch = window.fetch;
@@ -4142,6 +4466,7 @@ V1.3.0 / V1.4.0 舊樣本均可保留。`;
 
     function tick() {
         try {
+            renderBossAlerts();
             mountMarketButtons();
             if (!marketObserver && typeof MutationObserver === 'function' && document.body) {
                 marketObserver = new MutationObserver(mountMarketButtons);
@@ -4195,6 +4520,7 @@ V1.3.0 / V1.4.0 舊樣本均可保留。`;
     }, 5000);
     setInterval(tick, 2000);
     setInterval(mountMarketButtons, 1000);
+    setInterval(renderBossAlerts, 1000);
 
     console.info(
         `[Maple Training] V${VERSION} initialized`
