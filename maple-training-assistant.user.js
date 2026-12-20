@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         楓葉練功分析助手
 // @namespace    local.maple.training
-// @version      1.11.1
+// @version      1.12.0
 // @description  Adaptive training recommendation and persistent combat analytics
 // @match        https://play.szg08.com/game/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.11.1';
+    const VERSION = '1.12.0';
     const SAMPLE_MS = 60000;
     const HOUR_MS = 3600000;
     const DB_NAME = 'maple-training-history';
@@ -2484,7 +2484,8 @@
             const text = !normalized ? '｜歷史上架：請先前往自由市場更新物品資料' :
                 !saved ? '｜尚無歷史上架資訊' : '｜歷史上架：';
             const storageError = listingStorageErrors.has(activeCharacterId);
-            const renderKey = JSON.stringify([text, saved?.prices || [], storageError]);
+            const id = activeCharacterId;
+            const renderKey = JSON.stringify([id, token, normalized?.key, text, saved?.prices || [], storageError]);
             if (note.dataset.mapleListingRender === renderKey) continue;
             note.replaceChildren();
             element('span', text, note);
@@ -2495,6 +2496,37 @@
                     amount.dataset.mapleListingPrice = 'true';
                     amount.style.color = LISTING_PRICE_COLORS.find(([minimum]) => price >= minimum)[1];
                     amount.style.fontWeight = '600';
+                    const copy = element('button', '複製', note);
+                    copy.type = 'button';
+                    copy.dataset.mapleListingCopy = 'true';
+                    copy.style.cssText = 'margin-left:5px;padding:1px 5px;font:inherit;line-height:1.4;cursor:pointer';
+                    copy.setAttribute('aria-label', `複製歷史上架價格 ${fmt(price)}`);
+                    copy.setAttribute('aria-live', 'polite');
+                    const isCurrent = () => activeCharacterId === id &&
+                        row.getAttribute('data-batch-option') === token &&
+                        heading.textContent.trim() === target.name &&
+                        note.dataset.mapleListingRender === renderKey && note.isConnected !== false;
+                    const stop = event => event.stopPropagation();
+                    copy.onpointerdown = stop;
+                    copy.onkeydown = stop;
+                    copy.onkeyup = stop;
+                    copy.onclick = async event => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        if (copy.disabled || !isCurrent()) return;
+                        copy.disabled = true;
+                        copy.textContent = '複製中…';
+                        let message = '已複製';
+                        try {
+                            if (typeof navigator.clipboard?.writeText !== 'function') throw Error('Clipboard unavailable');
+                            await navigator.clipboard.writeText(String(price));
+                        } catch { message = '複製失敗'; }
+                        if (!isCurrent()) return;
+                        copy.textContent = message;
+                        copy.setAttribute('aria-label', `${message}：${fmt(price)}`);
+                        copy.title = message === '已複製' ? '已複製不含逗號的純數字' : '無法寫入剪貼簿，請確認瀏覽器權限後再試';
+                        copy.disabled = false;
+                    };
                 });
                 if (saved.prices.length > 1) element('span', '（多個掛單）', note);
             }
