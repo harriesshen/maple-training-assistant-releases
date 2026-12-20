@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         楓葉練功分析助手
 // @namespace    local.maple.training
-// @version      1.10.0
+// @version      1.11.0
 // @description  Adaptive training recommendation and persistent combat analytics
 // @match        https://play.szg08.com/game/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.10.0';
+    const VERSION = '1.11.0';
     const SAMPLE_MS = 60000;
     const HOUR_MS = 3600000;
     const DB_NAME = 'maple-training-history';
@@ -85,6 +85,10 @@
     let bossNotice = null;
     let bossSummary = null;
     let bossPopup = null;
+    let featureMenu = null;
+    let featureHeading = null;
+    let featureBack = null;
+    let featureBossButton = null;
     let bossOpen = false;
     let bossPosition = null;
     let bossDrag = null;
@@ -799,6 +803,8 @@
         if (id === activeCharacterId) return id !== null;
         releaseLock();
         activeCharacterId = id;
+        mountListingHistory();
+        if (bossRoot) setBossOpen(false);
         bossDeadlines.clear();
         bossNativeButtons.clear();
         bossTravel = null;
@@ -2222,6 +2228,7 @@
     }
 
     function ingest(data, sequence) {
+        observeListings(data, sequence);
         const c = data?.character;
         if (!c || sequence <= latestIngestSequence || sequence <= acceptedSequence) return;
         latestIngestSequence = sequence;
@@ -2322,6 +2329,177 @@
             );
         } catch {
             return false;
+        }
+    }
+
+    const LISTING_STORAGE_PREFIX = 'maple-listing-history-v1:';
+    const LISTING_GROUP_STATS = ['incSTR', 'incDEX', 'incINT', 'incLUK', 'incMAD', 'incPAD', 'incACC'];
+    const LISTING_PRICE_COLORS = [
+        [1000000000, '#ff8c8c'], [500000000, '#ffb366'], [100000000, '#f5d76e'],
+        [50000000, '#c6a0ff'], [10000000, '#85b8ff'], [5000000, '#67dce5'],
+        [1000000, '#7ee2a8'], [0, '#b8c1cc']
+    ];
+    const listingSequences = new Map();
+    const listingMemory = new Map();
+    const listingStorageErrors = new Set();
+    const listingInventories = new Map();
+
+    function listingRecords(id) {
+        if (!id) return [];
+        try {
+            const saved = JSON.parse(localStorage.getItem(LISTING_STORAGE_PREFIX + id) || '[]');
+            if (Array.isArray(saved) && !listingStorageErrors.has(id)) return mergeListingRecords(saved);
+        } catch {}
+        return mergeListingRecords(listingMemory.get(id) || []);
+    }
+
+    function mergeListingRecords(records) {
+        const groups = new Map();
+        for (const row of records) {
+            if (!row || !Array.isArray(row.prices) || !finite(row.observedAt) || row.observedAt < 0) continue;
+            const prices = [...new Set(row.prices.filter(value => Number.isSafeInteger(value) && value > 0))]
+                .sort((a, b) => a - b);
+            if (!prices.length || typeof row.itemKey !== 'string') continue;
+            const match = /^gear:([1-9]\d*)$/.exec(row.itemKey);
+            const kind = match ? 'gear' : row.itemKey.split(':')[0];
+            const normalized = normalizeListing({ kind, name: row.name, price: prices[0], qty: 1,
+                key: row.itemKey.slice(kind.length + 1),
+                gear: match ? { itemId: Number(match[1]), stats: row.stats } : undefined });
+            if (!normalized) continue;
+            const previous = groups.get(normalized.key);
+            if (!previous || row.observedAt > previous.observedAt) {
+                groups.set(normalized.key, { ...normalized, prices, observedAt: row.observedAt });
+            } else if (row.observedAt === previous.observedAt) {
+                previous.prices = [...new Set([...previous.prices, ...prices])].sort((a, b) => a - b);
+            }
+        }
+        return [...groups.values()];
+    }
+
+    function normalizeListing(listing) {
+        if (!listing || typeof listing.name !== 'string' || !listing.name.trim() ||
+            !Number.isSafeInteger(listing.price) || listing.price <= 0 ||
+            !Number.isSafeInteger(listing.qty) || listing.qty <= 0) return null;
+        const gear = listing.kind === 'gear' ? listing.gear : null;
+        let itemKey;
+        let stats = {};
+        if (gear) {
+            if (!Number.isSafeInteger(gear.itemId) || gear.itemId <= 0 ||
+                !gear.stats || typeof gear.stats !== 'object' || Array.isArray(gear.stats)) return null;
+            for (const key of LISTING_GROUP_STATS) {
+                const value = Object.prototype.hasOwnProperty.call(gear.stats, key) ? gear.stats[key] : 0;
+                if (!Number.isFinite(value)) return null;
+                stats[key] = value;
+            }
+            itemKey = `gear:${gear.itemId}`;
+        } else {
+            if (!['item', 'cash'].includes(listing.kind) || typeof listing.key !== 'string' || !listing.key) return null;
+            itemKey = `${listing.kind}:${listing.key}`;
+        }
+        return { key: JSON.stringify([itemKey, stats]), itemKey, name: listing.name, stats };
+    }
+
+    async function observeListings(data, sequence) {
+        const id = data?.characterId;
+        const market = data?.market;
+        if (typeof id !== 'string' || !id || market?.characterId !== id || !Number.isSafeInteger(sequence)) return;
+        const previousInventory = listingInventories.get(id);
+        if (market.sellInventory && sequence > (previousInventory?.sequence ?? -1)) {
+            const targets = new Map(previousInventory?.targets || []);
+            if (Array.isArray(market.sellInventory.equipmentBag)) {
+                for (const token of targets.keys()) if (token.startsWith('gear:')) targets.delete(token);
+                for (const gear of market.sellInventory.equipmentBag) {
+                    if (typeof gear?.uid !== 'string' || !gear.uid) continue;
+                    targets.set(`gear:${gear.uid}`, { kind: 'gear', gear, name: gear.name, price: 1, qty: 1 });
+                }
+            }
+            const inventory = market.sellInventory.inventory;
+            if (inventory && typeof inventory === 'object' && !Array.isArray(inventory)) {
+                for (const token of targets.keys()) if (token.startsWith('item:')) targets.delete(token);
+                for (const [key, qty] of Object.entries(inventory)) {
+                    const name = catalog?.items?.[key]?.name;
+                    if (typeof name === 'string' && positive(qty)) {
+                        targets.set(`item:${key}`, { kind: 'item', key, name, price: 1, qty: 1 });
+                    }
+                }
+            }
+            listingInventories.set(id, { sequence, targets });
+            mountListingHistory();
+        }
+        if (!Array.isArray(market.mine?.listings)) return;
+        if (sequence <= (listingSequences.get(id) ?? -1)) return;
+        const observedAt = Date.now();
+        const groups = new Map();
+        for (const listing of market.mine.listings) {
+            const normalized = normalizeListing(listing);
+            if (!normalized) continue;
+            let group = groups.get(normalized.key);
+            if (!group) {
+                group = { ...normalized, prices: [], observedAt };
+                groups.set(group.key, group);
+            }
+            if (!group.prices.includes(listing.price)) group.prices.push(listing.price);
+        }
+        const save = () => {
+            if (sequence <= (listingSequences.get(id) ?? -1)) return;
+            listingSequences.set(id, sequence);
+            const merged = new Map(listingRecords(id).filter(row => row && typeof row.key === 'string')
+                .map(row => [row.key, row]));
+            for (const group of groups.values()) {
+                group.prices.sort((a, b) => a - b);
+                merged.set(group.key, group);
+            }
+            const rows = [...merged.values()];
+            listingMemory.set(id, rows);
+            try {
+                localStorage.setItem(LISTING_STORAGE_PREFIX + id, JSON.stringify(rows));
+                listingStorageErrors.delete(id);
+            } catch { listingStorageErrors.add(id); }
+            mountListingHistory();
+        };
+        try {
+            if (navigator.locks?.request) await navigator.locks.request(LISTING_STORAGE_PREFIX + id, save);
+            else save();
+        } catch { listingStorageErrors.add(id); }
+    }
+
+    function mountListingHistory() {
+        if (!document.querySelectorAll) return;
+        const inventory = listingInventories.get(activeCharacterId);
+        const records = new Map(listingRecords(activeCharacterId).map(row => [row.key, row]));
+        for (const row of document.querySelectorAll('#marketBatchOptions [data-batch-option]')) {
+            const heading = row.querySelector?.('b');
+            const token = row.getAttribute?.('data-batch-option');
+            if (!heading || !token) continue;
+            let note = row.querySelector('[data-maple-listing-history]');
+            if (!note) {
+                note = document.createElement('small');
+                note.dataset.mapleListingHistory = 'true';
+                note.style.cssText = 'margin-left:8px;font-size:12px;font-weight:normal;white-space:normal;color:inherit;opacity:.85';
+                heading.after(note);
+            }
+            const target = inventory?.targets.get(token);
+            const normalized = target?.name === heading.textContent.trim() ? normalizeListing(target) : null;
+            const saved = normalized ? records.get(normalized.key) : null;
+            const text = !normalized ? '｜歷史上架：請先前往自由市場更新物品資料' :
+                !saved ? '｜尚無歷史上架資訊' : '｜歷史上架：';
+            const storageError = listingStorageErrors.has(activeCharacterId);
+            const renderKey = JSON.stringify([text, saved?.prices || [], storageError]);
+            if (note.dataset.mapleListingRender === renderKey) continue;
+            note.replaceChildren();
+            element('span', text, note);
+            if (saved) {
+                saved.prices.forEach((price, index) => {
+                    if (index) element('span', ' / ', note);
+                    const amount = element('span', fmt(price), note);
+                    amount.dataset.mapleListingPrice = 'true';
+                    amount.style.color = LISTING_PRICE_COLORS.find(([minimum]) => price >= minimum)[1];
+                    amount.style.fontWeight = '600';
+                });
+                if (saved.prices.length > 1) element('span', '（多個掛單）', note);
+            }
+            if (storageError) element('span', '｜儲存失敗，新資訊僅暫存本分頁', note);
+            note.dataset.mapleListingRender = renderKey;
         }
     }
 
@@ -2584,6 +2762,7 @@
     }
 
     function mountMarketButtons() {
+        mountListingHistory();
         if (!document.querySelectorAll) return;
         for (const tooltip of document.querySelectorAll('.classic-gear-tooltip.compact-gear, #dialogBody .bag-detail')) {
             const actions = tooltip.querySelector('.bag-actions');
@@ -2770,7 +2949,15 @@
         bossOpen = open;
         bossSummary.setAttribute('aria-expanded', String(open));
         bossPopup.hidden = !open;
-        bossList.hidden = bossNotice.hidden = !open;
+        setFeatureView('menu');
+    }
+
+    function setFeatureView(view) {
+        featureMenu.hidden = !bossOpen || view !== 'menu';
+        bossList.hidden = bossNotice.hidden = !bossOpen || view !== 'boss';
+        featureBack.hidden = !bossOpen || view !== 'boss';
+        featureHeading.textContent = view === 'boss' ? 'BOSS 紀錄' : '功能列表';
+        bossPopup.setAttribute('aria-label', featureHeading.textContent);
         layoutBossPopup();
     }
 
@@ -2830,7 +3017,7 @@
         }
         if (!bossRoot) {
             const host = element('div', null, document.body);
-            host.id = 'maple-boss-alert';
+            host.id = 'maple-assistant-features';
             host.style.cssText = 'position:fixed;z-index:2147483646;max-width:calc(100vw - 16px)';
             bossRoot = host.attachShadow({ mode: 'closed' });
             element('style', `
@@ -2850,6 +3037,9 @@
                 .heading, .notice { flex-shrink:0; }
                 .notice { margin:0; padding:10px 14px; color:#b9c9dc; font-size:12px; max-height:35vh; overflow:auto; }
                 .list { min-height:0; max-height:min(50vh,400px); overflow:auto; }
+                .features { display:flex; flex-direction:column; gap:10px; padding:14px; overflow:auto; }
+                .features button { text-align:left; padding:12px; border:1px solid #6f8fab;
+                    border-radius:8px; background:#294760; }
                 article { padding:10px 14px; border-top:1px solid #344357; display:flex; align-items:center; gap:12px; }
                 article div { flex:1; min-width:0; }
                 strong, small { display:block; }
@@ -2861,30 +3051,39 @@
                 button:focus-visible { outline:2px solid #ffd48c; outline-offset:-3px; }
                 [hidden] { display:none !important; }
             `, bossRoot);
-            bossSummary = element('button', 'BOSS', bossRoot);
+            bossSummary = element('button', '功能', bossRoot);
             bossSummary.className = 'launcher';
             bossSummary.type = 'button';
-            bossSummary.title = '點擊查看 BOSS，拖曳調整位置';
+            bossSummary.title = '點擊開啟功能列表，拖曳調整位置';
             bossSummary.setAttribute('aria-expanded', String(bossOpen));
-            bossSummary.setAttribute('aria-controls', 'boss-alert-list');
+            bossSummary.setAttribute('aria-controls', 'assistant-feature-list');
             const panel = element('section', null, bossRoot);
             bossPopup = panel;
-            panel.id = 'boss-alert-list';
+            panel.id = 'assistant-feature-list';
             panel.className = 'panel';
-            panel.setAttribute('aria-label', 'BOSS 提醒');
+            panel.setAttribute('aria-label', '功能列表');
             const heading = element('div', null, panel);
             heading.className = 'heading';
-            element('b', 'BOSS 提醒', heading);
+            featureHeading = element('b', '功能列表', heading);
             const close = element('button', '關閉', heading);
             close.type = 'button';
             close.className = 'close';
-            close.setAttribute('aria-label', '關閉 BOSS 列表');
+            close.setAttribute('aria-label', '關閉功能列表');
             close.onclick = () => { setBossOpen(false); bossSummary.focus(); };
+            featureBack = element('button', '返回功能列表', heading);
+            featureBack.type = 'button';
+            featureBack.className = 'close';
+            featureBack.onclick = () => { setFeatureView('menu'); featureBossButton.focus(); };
             bossNotice = element('p', null, panel);
             bossNotice.className = 'notice';
             bossNotice.setAttribute('role', 'status');
             bossList = element('div', null, panel);
             bossList.className = 'list';
+            featureMenu = element('div', null, panel);
+            featureMenu.className = 'features';
+            featureBossButton = element('button', 'BOSS 紀錄', featureMenu);
+            featureBossButton.type = 'button';
+            featureBossButton.onclick = () => { setFeatureView('boss'); featureBack.focus(); };
             const viewport = bossViewport();
             let saved = null;
             try { saved = JSON.parse(localStorage.getItem(BOSS_POSITION_KEY) || 'null'); } catch {}
@@ -2896,9 +3095,11 @@
         bossRoot.host.hidden = false;
         const rows = bossAlerts();
         const ready = rows.filter(row => row.status === 'ready' || row.status === 'spawned').length;
-        const title = ready ? `BOSS · ${ready}` : 'BOSS';
+        const title = ready ? `功能 · ${ready}` : '功能';
         if (bossSummary.textContent !== title) bossSummary.textContent = title;
-        bossSummary.setAttribute('aria-label', `BOSS 提醒，${ready} 隻可前往`);
+        bossSummary.setAttribute('aria-label', `功能列表，BOSS ${ready} 隻可前往`);
+        const bossLabel = ready ? `BOSS 紀錄（${ready} 隻可前往）` : 'BOSS 紀錄';
+        if (featureBossButton.textContent !== bossLabel) featureBossButton.textContent = bossLabel;
         const notices = {
             pending: '已交給遊戲處理，請留意進圖確認視窗。',
             arrived: '已抵達。是否開始掛機由你自行決定。',
