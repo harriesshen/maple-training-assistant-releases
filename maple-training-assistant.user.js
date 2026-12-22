@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         楓葉練功分析助手
 // @namespace    local.maple.training
-// @version      1.12.0
+// @version      1.12.1
 // @description  Adaptive training recommendation and persistent combat analytics
 // @match        https://play.szg08.com/game/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.12.0';
+    const VERSION = '1.12.1';
     const SAMPLE_MS = 60000;
     const HOUR_MS = 3600000;
     const DB_NAME = 'maple-training-history';
@@ -2924,7 +2924,8 @@
                 canTravel: (status === 'ready' || status === 'spawned') && character?.map !== map.id &&
                     !document.getElementById?.('switching') &&
                     native?.characterId === activeCharacterId &&
-                    !native.button.disabled && native.button.onclick === native.handler &&
+                    (native.button.isConnected === false || !native.button.disabled) &&
+                    native.button.onclick === native.handler &&
                     nativeBossMap(native.button) === map.id
             };
         }));
