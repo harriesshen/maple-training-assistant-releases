@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         楓葉練功分析助手
 // @namespace    local.maple.training
-// @version      1.12.1
+// @version      1.13.0
 // @description  Adaptive training recommendation and persistent combat analytics
 // @match        https://play.szg08.com/game/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.12.1';
+    const VERSION = '1.13.0';
     const SAMPLE_MS = 60000;
     const HOUR_MS = 3600000;
     const DB_NAME = 'maple-training-history';
@@ -89,6 +89,9 @@
     let featureHeading = null;
     let featureBack = null;
     let featureBossButton = null;
+    let featureLogButton = null;
+    let featureLogPanel = null;
+    let featureView = 'menu';
     let bossOpen = false;
     let bossPosition = null;
     let bossDrag = null;
@@ -2227,7 +2230,577 @@
         resetSampling(current, c);
     }
 
+    const PERSONAL_LOG_TYPES = ['battle', 'experience', 'loot'];
+    const PERSONAL_LOG_MAX_TIME = 8640000000000000;
+    const PERSONAL_LOG_RETENTION_MS = 24 * HOUR_MS;
+    const PERSONAL_LOG_CLEANUP_INTERVAL_MS = 60000;
+    const PERSONAL_LOG_CLEANUP_BATCH_SIZE = 200;
+    let personalLogDatabase = null;
+    let personalLogQueue = Promise.resolve();
+    let personalLogStatus = '等待個人日誌';
+    let personalLogRevision = 0;
+    let personalLogUI = null;
+    let personalLogLastCleanup = null;
+    const personalLogChannel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('maple-personal-logs-v1') : null;
+    if (personalLogChannel) personalLogChannel.onmessage = () => { personalLogRevision++; dirty = true; };
+
+    function personalLogObject(value) {
+        return value !== null && typeof value === 'object' && !Array.isArray(value);
+    }
+
+    function personalLogCutoff() {
+        return Math.max(0, Date.now() - PERSONAL_LOG_RETENTION_MS);
+    }
+
+    function openPersonalLogDatabase() {
+        if (personalLogDatabase) return personalLogDatabase;
+        personalLogDatabase = new Promise((resolve, reject) => {
+            const request = indexedDB.open('maple-personal-logs', 1);
+            let failed = false;
+            request.onupgradeneeded = () => {
+                const db = request.result;
+                for (const name of ['records', 'counts']) {
+                    const store = db.createObjectStore(name, { keyPath: 'id' });
+                    store.createIndex('ownerTime', ['characterId', 'time', 'id']);
+                    store.createIndex('ownerTypeTime', ['characterId', 'type', 'time', 'id']);
+                }
+                db.createObjectStore('owners', { keyPath: 'id' });
+            };
+            request.onsuccess = () => {
+                const db = request.result;
+                if (failed) { db.close(); return; }
+                db.onversionchange = () => {
+                    db.close();
+                    personalLogDatabase = null;
+                    personalLogStatus = '日誌資料庫版本已變更，下一次操作將重新連線';
+                };
+                resolve(db);
+            };
+            request.onerror = () => reject(request.error || Error('日誌資料庫開啟失敗'));
+            request.onblocked = () => { failed = true; reject(Error('日誌資料庫開啟遭封鎖，請關閉舊分頁後重試')); };
+        }).catch(error => { personalLogDatabase = null; throw error; });
+        return personalLogDatabase;
+    }
+
+    function personalLogTransaction(db, stores, mode, action) {
+        return new Promise((resolve, reject) => {
+            const tx = db.transaction(stores, mode);
+            let result;
+            let failure;
+            const protect = callback => (...args) => {
+                try { callback(...args); }
+                catch (error) { failure = error; tx.abort(); }
+            };
+            tx.oncomplete = () => resolve(result);
+            tx.onabort = () => reject(failure || tx.error || Error('日誌交易中斷'));
+            tx.onerror = () => { failure ||= tx.error; };
+            protect(() => action(tx, value => { result = value; }, protect))();
+        });
+    }
+
+    function personalLogFilter(options = {}) {
+        const { characterId: id, type = '', from = 0, to = PERSONAL_LOG_MAX_TIME, before = null, limit = 50 } = options;
+        if (typeof id !== 'string' || !id || (type !== '' && !PERSONAL_LOG_TYPES.includes(type)) ||
+            !Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || to > PERSONAL_LOG_MAX_TIME || from > to ||
+            !Number.isInteger(limit) || limit < 1 || limit > 200) throw Error('無效的日誌篩選條件');
+        const prefix = type ? [id, type] : [id];
+        if (before && (!Array.isArray(before) || before.length !== prefix.length + 2 ||
+            !prefix.every((part, index) => before[index] === part) || !Number.isSafeInteger(before.at(-2)) ||
+            before.at(-2) < from || before.at(-2) > to || typeof before.at(-1) !== 'string')) {
+            throw Error('無效的日誌分頁位置');
+        }
+        return { characterId: id, type, from, to, before, limit, prefix };
+    }
+
+    function personalLogRange(filter) {
+        return IDBKeyRange.bound([...filter.prefix, filter.from, ''],
+            filter.before || [...filter.prefix, filter.to, []], false, Boolean(filter.before));
+    }
+
+    function personalLogHidden(owner, type, time) {
+        return (owner.cleared || []).some(range => range.type === type && time >= range.from && time <= range.to);
+    }
+
+    function personalLogPacket(data) {
+        const c = data?.character;
+        const delta = data?.viewDelta;
+        if (!personalLogObject(c) || typeof c.id !== 'string' || !c.id || delta?.version !== 1 || delta.characterId !== c.id ||
+            !Array.isArray(data.characters) || !data.characters.some(own => own?.id === c.id) ||
+            !positive(data.serverTime)) return null;
+        if (!Array.isArray(c.log) && !Array.isArray(c.experienceLog)) return null;
+        const cursor = data.combatCursor;
+        const solo = typeof cursor?.instanceId === 'string' && cursor.instanceId.startsWith(`solo:${c.id}:`) &&
+            typeof cursor.epoch === 'string' && cursor.epoch.length > 0 && Number.isSafeInteger(cursor.order) && cursor.order >= 0;
+        const streams = [];
+        let skipped = 0;
+        for (const field of ['log', 'experienceLog']) {
+            if (!Array.isArray(c[field])) continue;
+            const entries = [];
+            for (const item of c[field]) {
+                const type = field === 'experienceLog' ? 'experience' : item?.kind;
+                if (!PERSONAL_LOG_TYPES.includes(type)) continue;
+                if (!personalLogObject(item) || !Number.isSafeInteger(item.time) || item.time <= 0 || item.time > PERSONAL_LOG_MAX_TIME) {
+                    skipped++; continue;
+                }
+                const row = { characterId: c.id, type, time: item.time };
+                if (type === 'experience') {
+                    if (item.sourceId !== c.id || !Number.isSafeInteger(item.xp) || item.xp < 0 ||
+                        typeof item.mobName !== 'string' || !item.mobName) { skipped++; continue; }
+                    Object.assign(row, { sourceId: item.sourceId, mobName: item.mobName, xp: item.xp });
+                } else {
+                    if (!solo || typeof item.t !== 'string' || !item.t) { skipped++; continue; }
+                    row.text = item.t;
+                    if (type === 'battle') {
+                        if (!Number.isSafeInteger(item.order) || item.order < 0 || item.order > cursor.order ||
+                            item.eventId !== `${cursor.instanceId}:${cursor.epoch}:${item.order}`) { skipped++; continue; }
+                        row.eventId = item.eventId;
+                        row.order = item.order;
+                    }
+                }
+                entries.push(row);
+            }
+            streams.push({ field, entries, token: delta.logs?.[field], prepend: delta.prepend?.[field] });
+        }
+        return { id: c.id, name: typeof c.name === 'string' ? c.name : c.id, serverTime: data.serverTime, streams, skipped };
+    }
+
+    function enqueuePersonalLogOperation(operation) {
+        const result = personalLogQueue.then(operation).catch(error => {
+            personalLogStatus = '日誌儲存或讀取失敗：' + (error?.message || 'Unknown error');
+            personalLogRevision++;
+            dirty = true;
+            throw error;
+        });
+        personalLogQueue = result.catch(() => {});
+        return result;
+    }
+
+    async function ensurePersonalLogRetention(db) {
+        const now = Date.now();
+        if (personalLogLastCleanup !== null && now >= personalLogLastCleanup &&
+            now - personalLogLastCleanup < PERSONAL_LOG_CLEANUP_INTERVAL_MS) return 0;
+        const cutoff = personalLogCutoff();
+        const owners = await personalLogTransaction(db, ['owners'], 'readonly', (tx, done, protect) => {
+            const ids = [];
+            const request = tx.objectStore('owners').openCursor();
+            request.onsuccess = protect(() => {
+                const cursor = request.result;
+                if (!cursor) { done(ids); return; }
+                ids.push(cursor.value.id);
+                cursor.continue();
+            });
+        });
+        let removed = 0;
+        for (const id of owners) {
+            let batch;
+            do {
+                batch = await personalLogTransaction(db, ['records', 'counts', 'owners'], 'readwrite', (tx, done, protect) => {
+                    const result = { records: 0, counts: 0, more: false };
+                    done(result);
+                    const request = tx.objectStore('owners').get(id);
+                    request.onsuccess = protect(() => {
+                        const owner = request.result;
+                        if (!owner) return;
+                        const boundary = Math.max(cutoff, owner.expiredBefore || 0);
+                        owner.expiredBefore = boundary;
+                        owner.cleared = (owner.cleared || []).filter(range => range.to >= boundary)
+                            .map(range => ({ ...range, from: Math.max(range.from, boundary) }));
+                        for (const field of Object.keys(owner.heads || {})) {
+                            if (owner.heads[field].serverTime < boundary) delete owner.heads[field];
+                        }
+                        tx.objectStore('owners').put(owner);
+                        for (const name of ['records', 'counts']) {
+                            const cursorRequest = tx.objectStore(name).index('ownerTime')
+                                .openCursor(IDBKeyRange.bound([id, 0, ''], [id, boundary], false, true));
+                            cursorRequest.onsuccess = protect(() => {
+                                const cursor = cursorRequest.result;
+                                if (!cursor) return;
+                                if (result[name] >= PERSONAL_LOG_CLEANUP_BATCH_SIZE) { result.more = true; return; }
+                                cursor.delete();
+                                result[name]++;
+                                cursor.continue();
+                            });
+                        }
+                    });
+                });
+                removed += batch.records;
+            } while (batch.more);
+        }
+        personalLogLastCleanup = now;
+        if (removed) {
+            personalLogStatus = `已自動清理 ${removed} 筆超過 24 小時的日誌`;
+            personalLogRevision++;
+            dirty = true;
+            personalLogChannel?.postMessage({ changed: true });
+        }
+        return removed;
+    }
+
+    function cleanupPersonalLogs() {
+        return enqueuePersonalLogOperation(async () => ensurePersonalLogRetention(await openPersonalLogDatabase()));
+    }
+
+    function observePersonalLogs(data) {
+        const packet = personalLogPacket(data);
+        if (!packet) return Promise.resolve();
+        return enqueuePersonalLogOperation(async () => {
+            const db = await openPersonalLogDatabase();
+            await ensurePersonalLogRetention(db);
+            const tally = await personalLogTransaction(db, ['records', 'counts', 'owners'], 'readwrite', (tx, done, protect) => {
+                const owners = tx.objectStore('owners');
+                const records = tx.objectStore('records');
+                const counts = tx.objectStore('counts');
+                const request = owners.get(packet.id);
+                request.onsuccess = protect(() => {
+                    const owner = request.result || { id: packet.id, name: packet.name, heads: {}, cleared: [], latestTime: 0 };
+                    const cutoff = Math.max(personalLogCutoff(), owner.expiredBefore || 0);
+                    owner.expiredBefore = cutoff;
+                    if (packet.serverTime >= owner.latestTime) owner.name = packet.name;
+                    const inserted = { count: 0 };
+                    let remaining = packet.streams.length;
+                    function finishStream() {
+                        if (--remaining > 0) return;
+                        owner.latestTime = Math.max(owner.latestTime, packet.serverTime);
+                        owners.put(owner);
+                        done(inserted);
+                    }
+                    for (const stream of packet.streams) {
+                        const previous = owner.heads[stream.field];
+                        const validToken = typeof stream.token === 'string' && stream.token.length > 0;
+                        if (validToken && previous?.tokens.includes(stream.token)) { finishStream(); continue; }
+                        const incremental = validToken && previous && stream.prepend && previous.token === stream.prepend.base &&
+                            Number.isSafeInteger(stream.prepend.length) && stream.prepend.length > 0;
+                        const groups = new Map();
+                        const battleIds = new Set();
+                        for (const row of stream.entries) {
+                            if (row.time < cutoff || personalLogHidden(owner, row.type, row.time)) continue;
+                            if (row.eventId) {
+                                row.id = JSON.stringify([row.characterId, row.type, row.eventId]);
+                                if (battleIds.has(row.id)) continue;
+                                battleIds.add(row.id);
+                                const get = records.get(row.id);
+                                get.onsuccess = protect(() => { if (!get.result) { records.put(row); inserted.count++; } });
+                                continue;
+                            }
+                            const fingerprint = JSON.stringify([row.characterId, row.type, row.time,
+                                row.text ?? null, row.mobName ?? null, row.xp ?? null, row.sourceId ?? null]);
+                            if (groups.has(fingerprint)) groups.get(fingerprint).count++;
+                            else groups.set(fingerprint, { row, count: 1 });
+                        }
+                        for (const [fingerprint, group] of groups) {
+                            const get = counts.get(fingerprint);
+                            get.onsuccess = protect(() => {
+                                const old = get.result?.count || 0;
+                                const target = incremental ? old + group.count : Math.max(old, group.count);
+                                for (let ordinal = old + 1; ordinal <= target; ordinal++) {
+                                    records.put({ ...group.row, id: JSON.stringify([fingerprint, ordinal]) });
+                                    inserted.count++;
+                                }
+                                counts.put({ id: fingerprint, characterId: packet.id, type: group.row.type,
+                                    time: group.row.time, count: target });
+                            });
+                        }
+                        if (validToken && packet.serverTime >= cutoff && (!previous || packet.serverTime >= previous.serverTime)) {
+                            owner.heads[stream.field] = { token: stream.token, serverTime: packet.serverTime,
+                                tokens: [...(previous?.tokens || []), stream.token].slice(-64) };
+                        }
+                        finishStream();
+                    }
+                });
+            });
+            const added = tally.count;
+            personalLogStatus = `已保存本次 ${added} 筆日誌` + (packet.skipped ? `；略過 ${packet.skipped} 筆無效或歸屬未確認事件` : '');
+            personalLogRevision++;
+            dirty = true;
+            personalLogChannel?.postMessage({ changed: true });
+            return added;
+        });
+    }
+
+    async function personalLogOwners() {
+        await cleanupPersonalLogs();
+        const db = await openPersonalLogDatabase();
+        return personalLogTransaction(db, ['owners'], 'readonly', (tx, done, protect) => {
+            const owners = [];
+            const request = tx.objectStore('owners').openCursor();
+            request.onsuccess = protect(() => {
+                const cursor = request.result;
+                if (!cursor) { done(owners); return; }
+                owners.push({ id: cursor.value.id, name: cursor.value.name, latestTime: cursor.value.latestTime });
+                cursor.continue();
+            });
+        });
+    }
+
+    async function queryPersonalLogs(options) {
+        const filter = personalLogFilter(options);
+        await cleanupPersonalLogs();
+        filter.from = Math.max(filter.from, personalLogCutoff());
+        if (filter.from > filter.to || (filter.before && filter.before.at(-2) < filter.from)) return { rows: [], next: null };
+        const db = await openPersonalLogDatabase();
+        return personalLogTransaction(db, ['records'], 'readonly', (tx, done, protect) => {
+            const rows = [];
+            let next = null;
+            let lastKey = null;
+            const request = tx.objectStore('records').index(filter.type ? 'ownerTypeTime' : 'ownerTime')
+                .openCursor(personalLogRange(filter), 'prev');
+            request.onsuccess = protect(() => {
+                const cursor = request.result;
+                if (!cursor || rows.length === filter.limit) {
+                    if (cursor) next = lastKey;
+                    done({ rows, next });
+                    return;
+                }
+                rows.push(cursor.value);
+                lastKey = cursor.key;
+                cursor.continue();
+            });
+        });
+    }
+
+    function clearPersonalLogs(options) {
+        const filter = personalLogFilter({ ...options, to: options.to ?? Date.now(), before: null });
+        return enqueuePersonalLogOperation(async () => {
+            const db = await openPersonalLogDatabase();
+            await ensurePersonalLogRetention(db);
+            filter.from = Math.max(filter.from, personalLogCutoff());
+            if (filter.from > filter.to) return 0;
+            const removed = await personalLogTransaction(db, ['records', 'counts', 'owners'], 'readwrite', (tx, done, protect) => {
+                let removed = 0;
+                for (const name of ['records', 'counts']) {
+                    const request = tx.objectStore(name).index(filter.type ? 'ownerTypeTime' : 'ownerTime')
+                        .openCursor(personalLogRange(filter));
+                    request.onsuccess = protect(() => {
+                        const cursor = request.result;
+                        if (!cursor) { done(removed); return; }
+                        cursor.delete();
+                        if (name === 'records') removed++;
+                        cursor.continue();
+                    });
+                }
+                const request = tx.objectStore('owners').get(filter.characterId);
+                request.onsuccess = protect(() => {
+                    const owner = request.result;
+                    if (!owner) return;
+                    const ranges = [...owner.cleared, ...(filter.type ? [filter.type] : PERSONAL_LOG_TYPES)
+                        .map(type => ({ type, from: filter.from, to: filter.to }))]
+                        .sort((a, b) => a.type.localeCompare(b.type) || a.from - b.from);
+                    owner.cleared = [];
+                    for (const range of ranges) {
+                        const previous = owner.cleared.at(-1);
+                        if (previous?.type === range.type && range.from <= previous.to + 1) previous.to = Math.max(previous.to, range.to);
+                        else owner.cleared.push(range);
+                    }
+                    tx.objectStore('owners').put(owner);
+                });
+            });
+            personalLogStatus = `已手動清理 ${removed} 筆日誌`;
+            personalLogRevision++;
+            dirty = true;
+            personalLogChannel?.postMessage({ changed: true });
+            return removed;
+        });
+    }
+
+    async function exportPersonalLogs(options, format = 'json') {
+        const filter = personalLogFilter({ ...options, before: null, limit: 200 });
+        if (!['json', 'csv'].includes(format)) throw Error('不支援的日誌匯出格式');
+        const records = [];
+        let page;
+        do {
+            page = await queryPersonalLogs({ ...filter, before: page?.next || null });
+            records.push(...page.rows);
+        } while (page.next);
+        const columns = ['characterId', 'type', 'time', 'text', 'mobName', 'xp', 'sourceId', 'eventId', 'order'];
+        const cell = value => {
+            let text = String(value ?? '');
+            if (/^[\s]*[=+@-]/.test(text) || /^[\t\r\n]/.test(text)) text = "'" + text;
+            return '"' + text.replace(/"/g, '""') + '"';
+        };
+        const text = format === 'json' ? JSON.stringify({ schemaVersion: 1, characterId: filter.characterId,
+            exportedAt: Date.now(), filter: { type: filter.type, from: filter.from, to: filter.to }, records }, null, 2)
+            : '\uFEFF' + columns.join(',') + '\r\n' + records.map(row => columns.map(key => cell(row[key])).join(',')).join('\r\n');
+        const url = URL.createObjectURL(new Blob([text], { type: format === 'json' ? 'application/json' : 'text/csv;charset=utf-8' }));
+        const link = element('a');
+        link.href = url;
+        link.download = `maple-personal-logs-${new Date().toISOString().slice(0, 10)}.${format}`;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        return records.length;
+    }
+
+    function personalLogSelection() {
+        return personalLogFilter({ characterId: personalLogUI.owner.value, type: personalLogUI.type.value });
+    }
+
+    function personalLogOwnerName(owner) {
+        return owner?.name && owner.name !== owner.id ? owner.name : '未命名角色';
+    }
+
+    function personalLogUIBusy(busy) {
+        const ui = personalLogUI;
+        ui.busy = busy;
+        for (const button of ui.actions) button.disabled = busy || (button.requiresOwner && !ui.owner.value);
+        ui.owner.disabled = busy;
+        ui.type.disabled = busy;
+        ui.previous.disabled = busy || ui.back.length === 0;
+        ui.nextButton.disabled = busy || !ui.next;
+    }
+
+    function mountPersonalLogs(parent) {
+        if (personalLogUI) return;
+        const ui = { back: [], before: null, next: null, request: 0, owners: [], actions: [], busy: false,
+            revision: -1, refreshedAt: 0 };
+        personalLogUI = ui;
+        element('p', '只保存在此瀏覽器，保留最近 24 小時；開啟時及每分鐘自動清理過期日誌。關閉期間無法清理，重新開啟後補清理。需要長期保存請匯出備份。', parent);
+        element('p', '目前確認單人地圖的戰鬥與掉寶，以及來源為本角色的經驗。組隊／歸屬未確認事件不收錄；經驗與掉寶缺少唯一 ID，斷線時同毫秒的相同事件可能無法完整區分。', parent);
+        const controls = element('div', null, parent);
+        controls.className = 'toolbar';
+        function input(tag, label, type) {
+            const wrapper = element('label', label + ' ', controls);
+            const node = element(tag, null, wrapper);
+            node.setAttribute('aria-label', label);
+            if (type) node.type = type;
+            return node;
+        }
+        ui.owner = input('select', '日誌角色');
+        ui.type = input('select', '日誌類型');
+        for (const [value, label] of [['', '全部'], ['battle', '戰鬥'], ['experience', '經驗'], ['loot', '掉寶']]) {
+            const option = element('option', label, ui.type);
+            option.value = value;
+        }
+        function button(label, callback, requiresOwner = true) {
+            const node = element('button', label, controls);
+            node.type = 'button';
+            node.onclick = callback;
+            node.requiresOwner = requiresOwner;
+            ui.actions.push(node);
+            return node;
+        }
+        const apply = () => refreshPersonalLogs();
+        ui.owner.onchange = apply;
+        ui.type.onchange = apply;
+        button('重新整理日誌', apply, false);
+        for (const [format, label] of [['json', '匯出日誌 JSON'], ['csv', '匯出日誌 CSV']]) {
+            button(label, () => personalLogUIAction(format));
+        }
+        button('清理所選日誌', () => personalLogUIAction('clear'));
+        ui.previous = button('上一頁', () => {
+            if (ui.busy || !ui.back.length) return;
+            ui.before = ui.back.pop();
+            return refreshPersonalLogs(false);
+        });
+        ui.nextButton = button('下一頁', () => {
+            if (ui.busy || !ui.next) return;
+            ui.back.push(ui.before);
+            ui.before = ui.next;
+            return refreshPersonalLogs(false);
+        });
+        ui.status = element('p', '開啟個人日誌後載入', parent);
+        ui.status.setAttribute('aria-label', '日誌狀態');
+        ui.status.setAttribute('role', 'status');
+        const wrapper = element('div', null, parent);
+        wrapper.className = 'table-wrap';
+        const table = element('table', null, wrapper);
+        const heading = element('tr', null, element('thead', null, table));
+        for (const label of ['時間', '類型', '內容']) element('th', label, heading);
+        ui.body = element('tbody', null, table);
+        ui.body.setAttribute('aria-label', '個人日誌內容');
+        personalLogUIBusy(false);
+    }
+
+    async function refreshPersonalLogs(reset = true) {
+        const ui = personalLogUI;
+        if (!ui) return;
+        const request = ++ui.request;
+        personalLogUIBusy(true);
+        if (reset) { ui.before = null; ui.back = []; }
+        try {
+            const owners = await personalLogOwners();
+            if (request !== ui.request) return;
+            const selected = ui.owner.value || activeCharacterId;
+            ui.owners = owners;
+            ui.owner.replaceChildren();
+            for (const owner of owners) {
+                const option = element('option', personalLogOwnerName(owner), ui.owner);
+                option.value = owner.id;
+            }
+            ui.owner.value = owners.some(owner => owner.id === selected) ? selected : (owners[0]?.id || '');
+            if (!ui.owner.value) {
+                ui.body.replaceChildren();
+                ui.next = null;
+                ui.status.textContent = personalLogStatus + '；等待正常遊戲回應確認角色';
+                return;
+            }
+            const filter = personalLogSelection();
+            if (ui.before && ui.before.at(-2) < personalLogCutoff()) { ui.before = null; ui.back = []; }
+            const page = await queryPersonalLogs({ ...filter, before: ui.before });
+            if (request !== ui.request) return;
+            ui.body.replaceChildren();
+            const labels = { battle: '戰鬥', experience: '經驗', loot: '掉寶' };
+            for (const row of page.rows) {
+                const tr = element('tr', null, ui.body);
+                element('td', new Date(row.time).toLocaleString('zh-TW'), tr);
+                element('td', labels[row.type], tr);
+                element('td', row.type === 'experience' ? `${row.mobName}：+${fmt(row.xp)} EXP` : row.text, tr);
+            }
+            ui.next = page.next;
+            ui.status.textContent = `${personalLogStatus}；第 ${ui.back.length + 1} 頁，本頁 ${page.rows.length} 筆`;
+            ui.revision = personalLogRevision;
+            ui.refreshedAt = Date.now();
+        } catch (error) {
+            if (request === ui.request) {
+                ui.next = null;
+                ui.body.replaceChildren();
+                ui.status.textContent = '日誌讀取失敗：' + (error?.message || 'Unknown error');
+            }
+        } finally {
+            if (request === ui.request) {
+                ui.revision = personalLogRevision;
+                ui.refreshedAt = Date.now();
+                personalLogUIBusy(false);
+            }
+        }
+    }
+
+    function refreshPersonalLogsIfNeeded() {
+        const ui = personalLogUI;
+        if (bossOpen && featureView === 'logs' && ui && !ui.busy &&
+            (ui.revision < 0 || (ui.revision !== personalLogRevision && Date.now() - ui.refreshedAt >= 5000))) {
+            return refreshPersonalLogs(false);
+        }
+    }
+
+    async function personalLogUIAction(action) {
+        const ui = personalLogUI;
+        if (ui.busy || !ui.owner.value) return;
+        let filter;
+        try { filter = personalLogSelection(); }
+        catch (error) { ui.status.textContent = error.message; return; }
+        if (action === 'clear') {
+            const owner = ui.owners.find(owner => owner.id === filter.characterId);
+            filter.to = Math.max(Date.now(), owner?.latestTime || 0);
+            const type = { battle: '戰鬥', experience: '經驗', loot: '掉寶', '': '全部' }[filter.type];
+            if (!confirm(`確定清理 ${personalLogOwnerName(owner)} 目前已保存的${type}日誌？\n` +
+                '此操作無法復原，建議先匯出備份。')) return;
+        }
+        personalLogUIBusy(true);
+        try {
+            if (action === 'clear') {
+                await clearPersonalLogs(filter);
+                await refreshPersonalLogs();
+            } else {
+                const count = await exportPersonalLogs(filter, action);
+                ui.status.textContent = `已匯出所選角色 ${count} 筆日誌`;
+            }
+        } catch (error) { ui.status.textContent = '日誌操作失敗：' + (error?.message || 'Unknown error'); }
+        finally { personalLogUIBusy(false); }
+    }
+
     function ingest(data, sequence) {
+        void observePersonalLogs(data).catch(() => {});
         observeListings(data, sequence);
         const c = data?.character;
         if (!c || sequence <= latestIngestSequence || sequence <= acceptedSequence) return;
@@ -2955,7 +3528,7 @@
     function layoutBossPopup() {
         if (!bossOpen) return;
         const viewport = bossViewport();
-        const width = Math.min(340, Math.max(0, viewport.width - 16));
+        const width = Math.min(featureView === 'logs' ? 760 : 340, Math.max(0, viewport.width - 16));
         const height = Math.min(bossPopup.getBoundingClientRect().height, Math.max(0, viewport.height - 16));
         const below = bossPosition.y + 44;
         const top = below + height <= viewport.height - 8 ? below :
@@ -2986,11 +3559,18 @@
     }
 
     function setFeatureView(view) {
+        featureView = view;
         featureMenu.hidden = !bossOpen || view !== 'menu';
         bossList.hidden = bossNotice.hidden = !bossOpen || view !== 'boss';
-        featureBack.hidden = !bossOpen || view !== 'boss';
-        featureHeading.textContent = view === 'boss' ? 'BOSS 紀錄' : '功能列表';
+        featureLogPanel.hidden = !bossOpen || view !== 'logs';
+        featureBack.hidden = !bossOpen || view === 'menu';
+        featureHeading.textContent = { boss: 'BOSS 紀錄', logs: '個人日誌' }[view] || '功能列表';
         bossPopup.setAttribute('aria-label', featureHeading.textContent);
+        bossPopup.style.width = view === 'logs' ? '760px' : '340px';
+        if (bossOpen && view === 'logs') {
+            mountPersonalLogs(featureLogPanel);
+            void refreshPersonalLogs();
+        }
         layoutBossPopup();
     }
 
@@ -3073,6 +3653,16 @@
                 .features { display:flex; flex-direction:column; gap:10px; padding:14px; overflow:auto; }
                 .features button { text-align:left; padding:12px; border:1px solid #6f8fab;
                     border-radius:8px; background:#294760; }
+                .logs { min-height:0; overflow:auto; padding:14px; }
+                .logs p { margin:0 0 10px; }
+                .logs .toolbar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+                .logs button, .logs input, .logs select { font:inherit; color:inherit; background:#223347;
+                    border:1px solid #6f8fab; border-radius:6px; padding:5px; max-width:100%; }
+                .logs label { min-width:0; max-width:100%; }
+                .logs .table-wrap { overflow:auto; }
+                .logs table { width:100%; border-collapse:collapse; }
+                .logs th, .logs td { text-align:left; vertical-align:top; padding:6px;
+                    border-bottom:1px solid #344357; overflow-wrap:anywhere; }
                 article { padding:10px 14px; border-top:1px solid #344357; display:flex; align-items:center; gap:12px; }
                 article div { flex:1; min-width:0; }
                 strong, small { display:block; }
@@ -3106,7 +3696,11 @@
             featureBack = element('button', '返回功能列表', heading);
             featureBack.type = 'button';
             featureBack.className = 'close';
-            featureBack.onclick = () => { setFeatureView('menu'); featureBossButton.focus(); };
+            featureBack.onclick = () => {
+                const entry = featureView === 'logs' ? featureLogButton : featureBossButton;
+                setFeatureView('menu');
+                entry.focus();
+            };
             bossNotice = element('p', null, panel);
             bossNotice.className = 'notice';
             bossNotice.setAttribute('role', 'status');
@@ -3117,6 +3711,11 @@
             featureBossButton = element('button', 'BOSS 紀錄', featureMenu);
             featureBossButton.type = 'button';
             featureBossButton.onclick = () => { setFeatureView('boss'); featureBack.focus(); };
+            featureLogButton = element('button', '個人日誌', featureMenu);
+            featureLogButton.type = 'button';
+            featureLogButton.onclick = () => { setFeatureView('logs'); featureBack.focus(); };
+            featureLogPanel = element('div', null, panel);
+            featureLogPanel.className = 'logs';
             const viewport = bossViewport();
             let saved = null;
             try { saved = JSON.parse(localStorage.getItem(BOSS_POSITION_KEY) || 'null'); } catch {}
@@ -4585,6 +5184,8 @@ V1.3.0 / V1.4.0 舊樣本均可保留。`;
 
         renderTabs();
 
+        void refreshPersonalLogsIfNeeded();
+
         const c = character;
 
         const abilities = c?.abilities || {};
@@ -4707,6 +5308,7 @@ V1.3.0 / V1.4.0 舊樣本均可保留。`;
                 marketObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
             }
             mount();
+            void refreshPersonalLogsIfNeeded();
 
             if (
                 Date.now() - lastCatalogRead >
@@ -4755,6 +5357,8 @@ V1.3.0 / V1.4.0 舊樣本均可保留。`;
     setInterval(tick, 2000);
     setInterval(mountMarketButtons, 1000);
     setInterval(renderBossAlerts, 1000);
+    setInterval(() => { void cleanupPersonalLogs().catch(() => {}); }, PERSONAL_LOG_CLEANUP_INTERVAL_MS);
+    void cleanupPersonalLogs().catch(() => {});
 
     console.info(
         `[Maple Training] V${VERSION} initialized`
