@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         楓葉練功分析助手
 // @namespace    local.maple.training
-// @version      1.13.0
+// @version      1.14.0
 // @description  Adaptive training recommendation and persistent combat analytics
 // @match        https://play.szg08.com/game/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.13.0';
+    const VERSION = '1.14.0';
     const SAMPLE_MS = 60000;
     const HOUR_MS = 3600000;
     const DB_NAME = 'maple-training-history';
@@ -98,6 +98,15 @@
     let bossSuppressClick = false;
     const BOSS_POSITION_KEY = 'maple-boss-position-v1';
     let bossRenderKey = '';
+    const FAVORITE_STORAGE_PREFIX = 'maple-favorite-maps-v1:';
+    const favoriteNativeButtons = new Map();
+    const favoriteNativeOwners = new WeakMap();
+    const favoriteBridgeButtons = new Map();
+    let favoriteUI = null;
+    let favoriteOwner = null;
+    let favoriteOpen = false;
+    let favoriteRenderKey = '';
+    let favoriteNotice = '';
 
     const fmt = n =>
         Number.isFinite(n)
@@ -810,6 +819,10 @@
         if (bossRoot) setBossOpen(false);
         bossDeadlines.clear();
         bossNativeButtons.clear();
+        clearFavoriteTravelBridges();
+        favoriteNativeButtons.clear();
+        favoriteOpen = false;
+        favoriteNotice = '';
         bossTravel = null;
         bossSequence = 0;
         bossRenderKey = '';
@@ -3426,6 +3439,251 @@
         }
     }
 
+    function favoriteMapDefinition(id) {
+        return typeof id === 'string' ? (catalog?.maps || []).find(map => map.id === id && !map.isTrial) : null;
+    }
+
+    function favoriteMapIds(fallback = []) {
+        if (!activeCharacterId) return [];
+        try {
+            const saved = JSON.parse(localStorage.getItem(FAVORITE_STORAGE_PREFIX + activeCharacterId) || '[]');
+            return Array.isArray(saved) ? [...new Set(saved.filter(id => typeof id === 'string'))] : [];
+        } catch { return fallback; }
+    }
+
+    function favoriteMaps() {
+        return favoriteMapIds().map(favoriteMapDefinition).filter(Boolean);
+    }
+
+    function saveFavoriteMaps(ids) {
+        try {
+            localStorage.setItem(FAVORITE_STORAGE_PREFIX + activeCharacterId, JSON.stringify(ids));
+            favoriteNotice = '';
+            syncFavoriteTravelBridges();
+            return true;
+        } catch {
+            favoriteNotice = '無法保存收藏，請確認瀏覽器允許本機儲存後重試。';
+            return false;
+        }
+    }
+
+    function addFavoriteMap(map, expectedCharacterId) {
+        if (!activeCharacterId || expectedCharacterId !== activeCharacterId || !favoriteMapDefinition(map)) return false;
+        const ids = favoriteMapIds(null);
+        if (!ids) {
+            favoriteNotice = '無法保存收藏，請確認瀏覽器允許本機儲存後重試。';
+            return false;
+        }
+        return !ids.includes(map) && saveFavoriteMaps([...ids, map]);
+    }
+
+    function removeFavoriteMap(map, expectedCharacterId) {
+        if (!activeCharacterId || expectedCharacterId !== activeCharacterId) return false;
+        const ids = favoriteMapIds(null);
+        if (!ids) {
+            favoriteNotice = '無法保存收藏，請確認瀏覽器允許本機儲存後重試。';
+            return false;
+        }
+        return ids.includes(map) && saveFavoriteMaps(ids.filter(id => id !== map));
+    }
+
+    function nativeFavoriteMap(button) {
+        try {
+            const action = JSON.parse(button.dataset.action);
+            return action?.type === 'map' && Object.keys(action).length === 2 && favoriteMapDefinition(action.map)
+                ? action.map : null;
+        } catch { return null; }
+    }
+
+    function clearFavoriteTravelBridges() {
+        for (const { button } of favoriteBridgeButtons.values()) button.remove();
+        favoriteBridgeButtons.clear();
+    }
+
+    function syncFavoriteTravelBridges() {
+        if (!document.body || typeof document.body.attachShadow !== 'function') return;
+        const maps = new Set(favoriteMaps().map(map => map.id));
+        for (const [map, entry] of favoriteBridgeButtons) {
+            if (entry.characterId === activeCharacterId && maps.has(map) &&
+                entry.button.isConnected && nativeFavoriteMap(entry.button) === map) continue;
+            entry.button.remove();
+            favoriteBridgeButtons.delete(map);
+            if (favoriteNativeButtons.get(map)?.button === entry.button) favoriteNativeButtons.delete(map);
+        }
+        if (!activeCharacterId || document.getElementById?.('switching')) return;
+        for (const map of maps) {
+            if (favoriteBridgeButtons.has(map)) continue;
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.hidden = true;
+            button.disabled = true;
+            button.dataset.action = JSON.stringify({ type: 'map', map });
+            button.dataset.mapleFavoriteBridge = activeCharacterId;
+            favoriteNativeOwners.set(button, activeCharacterId);
+            // The game's normal bind()/buttons() pass owns the handler and busy state.
+            document.body.append(button);
+            favoriteBridgeButtons.set(map, { button, characterId: activeCharacterId });
+        }
+    }
+
+    function captureFavoriteTravelButtons() {
+        if (!activeCharacterId || document.getElementById?.('switching')) return;
+        for (const button of document.querySelectorAll?.('button[data-action]') || []) {
+            const map = nativeFavoriteMap(button);
+            if (!map || button.isConnected === false) continue;
+            if (!favoriteNativeOwners.has(button)) favoriteNativeOwners.set(button, activeCharacterId);
+            if (favoriteNativeOwners.get(button) !== activeCharacterId) continue;
+            if (favoriteBridgeButtons.get(map)?.button === button && typeof button.onclick !== 'function') continue;
+            if (typeof button.onclick !== 'function' && typeof button.click !== 'function') continue;
+            favoriteNativeButtons.set(map, { button, handler: button.onclick, characterId: activeCharacterId });
+        }
+    }
+
+    function canTravelToFavorite(map) {
+        const native = favoriteNativeButtons.get(map);
+        const bridge = favoriteBridgeButtons.get(map)?.button === native?.button;
+        const levelLimit = favoriteMapDefinition(map)?.levelLimit || 0;
+        return Boolean(activeCharacterId && character?.map !== map && favoriteMapDefinition(map) &&
+            (!levelLimit || (finite(character?.lv) && character.lv >= levelLimit)) &&
+            !document.getElementById?.('switching') && native?.characterId === activeCharacterId &&
+            nativeFavoriteMap(native.button) === map && native.button.onclick === native.handler &&
+            (!bridge || (native.button.isConnected === true && typeof native.handler === 'function')) &&
+            (native.button.isConnected === false
+                ? typeof native.handler === 'function'
+                : !native.button.disabled && (typeof native.handler === 'function' || typeof native.button.click === 'function')));
+    }
+
+    function travelToFavorite(map, expectedCharacterId, event) {
+        event?.preventDefault();
+        event?.stopPropagation();
+        if (!event?.isTrusted || expectedCharacterId !== activeCharacterId ||
+            !favoriteMapIds().includes(map) || !canTravelToFavorite(map)) return false;
+        const native = favoriteNativeButtons.get(map);
+        try {
+            if (typeof native.handler === 'function') native.handler.call(native.button);
+            else native.button.click();
+            favoriteNotice = '已交由遊戲處理前往，請依遊戲提示確認。';
+            return true;
+        } catch {
+            favoriteNotice = '遊戲前往入口執行失敗，請等待遊戲下一次正常更新後重試。';
+            return false;
+        }
+    }
+
+    function setFavoriteOpen(open) {
+        favoriteOpen = open;
+        favoriteUI.panel.hidden = !open;
+        favoriteUI.launcher.setAttribute('aria-expanded', String(open));
+        renderFavoriteMaps();
+    }
+
+    function renderFavoriteMaps() {
+        syncFavoriteTravelBridges();
+        captureFavoriteTravelButtons();
+        if (!document.body || typeof document.body.attachShadow !== 'function' || !activeCharacterId) {
+            if (favoriteUI) favoriteUI.root.host.hidden = true;
+            return;
+        }
+        if (!favoriteUI) {
+            const host = element('div', null, document.body);
+            host.id = 'maple-assistant-favorites';
+            host.style.cssText = 'position:fixed;right:12px;bottom:64px;z-index:2147483646;max-width:calc(100vw - 16px)';
+            const shadow = host.attachShadow({ mode: 'closed' });
+            element('style', `
+                :host { all:initial; font:14px/1.5 system-ui,sans-serif; color:#e6edf5; }
+                * { box-sizing:border-box; }
+                button { font:inherit; color:inherit; background:#294760; border:1px solid #6f8fab;
+                    border-radius:8px; padding:7px 10px; cursor:pointer; }
+                .launcher { border-radius:18px; font-weight:700; box-shadow:0 3px 12px #0005; }
+                section { position:absolute; bottom:44px; right:0; width:340px; max-width:calc(100vw - 16px);
+                    max-height:calc(100vh - 120px); overflow:auto; background:#182331; border:1px solid #506176;
+                    border-radius:12px; padding:12px; box-shadow:0 8px 28px #0006; }
+                header, article { display:flex; align-items:center; gap:8px; margin-bottom:10px; }
+                header b, article .travel { flex:1; min-width:0; overflow-wrap:anywhere; text-align:left; }
+                p { color:#b9c9dc; font-size:12px; margin:8px 0; }
+                button:disabled { opacity:.5; cursor:default; }
+                button:focus-visible { outline:2px solid #ffd48c; outline-offset:2px; }
+                [hidden] { display:none !important; }
+            `, shadow);
+            const launcher = element('button', '我的最愛', shadow);
+            launcher.type = 'button';
+            launcher.className = 'launcher';
+            launcher.setAttribute('aria-controls', 'assistant-favorite-maps');
+            const panel = element('section', null, shadow);
+            panel.id = 'assistant-favorite-maps';
+            panel.setAttribute('aria-label', '我的最愛地圖');
+            const heading = element('header', null, panel);
+            element('b', '我的最愛地圖', heading);
+            const close = element('button', '關閉', heading);
+            close.type = 'button';
+            const add = element('button', '加入目前地圖', panel);
+            add.type = 'button';
+            const notice = element('p', null, panel);
+            notice.setAttribute('role', 'status');
+            const list = element('div', null, panel);
+            favoriteUI = { root: shadow, launcher, panel, add, notice, list };
+            launcher.onclick = event => {
+                event.stopPropagation();
+                setFavoriteOpen(!favoriteOpen);
+                if (favoriteOpen) close.focus();
+            };
+            const hide = () => { setFavoriteOpen(false); launcher.focus(); };
+            close.onclick = hide;
+            shadow.addEventListener('keydown', event => {
+                if (event.key === 'Escape' && favoriteOpen) {
+                    event.preventDefault(); event.stopPropagation(); hide();
+                }
+            });
+        }
+        favoriteUI.root.host.hidden = false;
+        if (favoriteOwner !== activeCharacterId) {
+            favoriteOwner = activeCharacterId;
+            favoriteOpen = false;
+            favoriteNotice = '';
+        }
+        const id = activeCharacterId;
+        const currentMap = character?.map;
+        const maps = favoriteMaps();
+        favoriteUI.panel.hidden = !favoriteOpen;
+        favoriteUI.launcher.setAttribute('aria-expanded', String(favoriteOpen));
+        favoriteUI.add.disabled = !favoriteMapDefinition(currentMap) || maps.some(map => map.id === currentMap) ||
+            Boolean(document.getElementById?.('switching'));
+        favoriteUI.add.onclick = event => {
+            event.stopPropagation();
+            if (id === activeCharacterId && currentMap === character?.map && !document.getElementById?.('switching')) {
+                addFavoriteMap(currentMap, id);
+                renderFavoriteMaps();
+            }
+        };
+        favoriteUI.notice.textContent = favoriteNotice ||
+            (maps.length ? '點擊地圖名稱前往，不必開啟地圖頁。剛載入時請等待遊戲正常更新完成入口綁定。' : '尚未收藏地圖，可先加入目前地圖。');
+        const key = JSON.stringify([id, currentMap, character?.lv,
+            maps.map(map => [map.id, map.name, map.levelLimit, canTravelToFavorite(map.id)])]);
+        if (key === favoriteRenderKey) return;
+        favoriteRenderKey = key;
+        favoriteUI.list.replaceChildren();
+        for (const map of maps) {
+            const row = element('article', null, favoriteUI.list);
+            const travel = element('button', map.name || map.id, row);
+            travel.type = 'button';
+            travel.className = 'travel';
+            travel.disabled = !canTravelToFavorite(map.id);
+            travel.title = map.id === currentMap ? '目前所在地' : travel.disabled
+                ? map.levelLimit && character.lv < map.levelLimit ? `需要 Lv.${map.levelLimit}`
+                    : '等待遊戲正常更新或目前操作完成後啟用' : '前往此地圖';
+            travel.onclick = event => { travelToFavorite(map.id, id, event); renderFavoriteMaps(); };
+            const remove = element('button', '移除', row);
+            remove.type = 'button';
+            remove.setAttribute('aria-label', `移除收藏：${map.name || map.id}`);
+            remove.onclick = event => {
+                event.stopPropagation();
+                removeFavoriteMap(map.id, id);
+                renderFavoriteMaps();
+                favoriteUI.add.focus();
+            };
+        }
+    }
+
     function bossMaps() {
         return (catalog?.maps || []).filter(map => !map.isTrial && map.bossSpawns?.length);
     }
@@ -5302,6 +5560,7 @@ V1.3.0 / V1.4.0 舊樣本均可保留。`;
     function tick() {
         try {
             renderBossAlerts();
+            renderFavoriteMaps();
             mountMarketButtons();
             if (!marketObserver && typeof MutationObserver === 'function' && document.body) {
                 marketObserver = new MutationObserver(mountMarketButtons);
@@ -5357,6 +5616,7 @@ V1.3.0 / V1.4.0 舊樣本均可保留。`;
     setInterval(tick, 2000);
     setInterval(mountMarketButtons, 1000);
     setInterval(renderBossAlerts, 1000);
+    setInterval(renderFavoriteMaps, 1000);
     setInterval(() => { void cleanupPersonalLogs().catch(() => {}); }, PERSONAL_LOG_CLEANUP_INTERVAL_MS);
     void cleanupPersonalLogs().catch(() => {});
 
