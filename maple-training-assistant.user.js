@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         楓葉練功分析助手
 // @namespace    local.maple.training
-// @version      2.1.0
+// @version      2.2.0
 // @description  Local market tools, BOSS alerts, personal logs, favorite maps and daily quiz reminders
 // @match        https://play.szg08.com/game/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '2.1.0';
+    const VERSION = '2.2.0';
     const HOUR_MS = 3600000;
     let activeCharacterId = null;
     let requestSequence = 0;
@@ -736,14 +736,17 @@
         const time = knowledgeSnapshot.serverTime + Math.max(0, Date.now() - knowledgeSnapshot.receivedAt);
         const hour = Math.floor(((time + 8 * HOUR_MS) % (24 * HOUR_MS)) / HOUR_MS);
         return { pending: !knowledgeSnapshot.completed || taipeiDay(time) > taipeiDay(knowledgeSnapshot.serverTime),
-            cycle: hour >= 23 ? '3s' : hour >= 22 ? '6s' : '24s' };
+            cycle: hour >= 23 ? '3s' : hour >= 22 ? '6s' : '24s',
+            scale: hour >= 23 ? 3 : hour >= 22 ? 2.2 : 1 };
     }
 
     function restoreKnowledgeButton() {
         if (!knowledgeButton) return;
         knowledgeButton.classList.remove('mta-knowledge-reminder');
         knowledgeButton.classList.remove('mta-knowledge-urgent');
+        knowledgeButton.classList.remove('mta-knowledge-enlarged');
         knowledgeButton.style.removeProperty('--mta-knowledge-cycle');
+        knowledgeButton.style.removeProperty('--mta-knowledge-scale');
         if (knowledgeButton.title === '今日知識王尚未完成，請完成五題') knowledgeButton.title = knowledgeOriginalTitle;
         knowledgeButton = null;
     }
@@ -763,6 +766,17 @@
                 }
                 #socialQuick.mta-knowledge-urgent {
                     animation: mta-knowledge-urgent 3s steps(1, end) infinite !important;
+                }
+                #socialQuick.mta-knowledge-enlarged {
+                    zoom: var(--mta-knowledge-scale) !important;
+                    grid-row: 2 !important;
+                    grid-column: 1 / -1 !important;
+                    justify-self: start !important;
+                    box-sizing: border-box !important;
+                    min-inline-size: 0 !important;
+                    max-inline-size: 100% !important;
+                    white-space: normal !important;
+                    overflow-wrap: anywhere !important;
                 }
                 @keyframes mta-knowledge-urgent {
                     0%, 100% { background-color: #b95700; border-color: #ffba59; box-shadow: 0 0 0 2px #ffba59, 0 0 20px #ffad42; }
@@ -795,6 +809,13 @@
         button.title = '今日知識王尚未完成，請完成五題';
         button.style.setProperty('--mta-knowledge-cycle', state.cycle);
         button.classList.add('mta-knowledge-reminder');
+        if (state.scale > 1) {
+            button.style.setProperty('--mta-knowledge-scale', String(state.scale));
+            button.classList.add('mta-knowledge-enlarged');
+        } else {
+            button.classList.remove('mta-knowledge-enlarged');
+            button.style.removeProperty('--mta-knowledge-scale');
+        }
         if (state.cycle === '3s') button.classList.add('mta-knowledge-urgent');
         else button.classList.remove('mta-knowledge-urgent');
     }
