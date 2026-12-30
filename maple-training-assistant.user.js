@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         楓葉練功分析助手
 // @namespace    local.maple.training
-// @version      2.0.0
-// @description  Local market tools, BOSS alerts, personal logs and favorite maps
+// @version      2.1.0
+// @description  Local market tools, BOSS alerts, personal logs, favorite maps and daily quiz reminders
 // @match        https://play.szg08.com/game/*
 // @run-at       document-start
 // @grant        none
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '2.0.0';
+    const VERSION = '2.1.0';
     const HOUR_MS = 3600000;
     let activeCharacterId = null;
     let requestSequence = 0;
@@ -25,6 +25,11 @@
     let catalogRaw = null;
     let monsterIndex = new Map();
     let lastCatalogRead = 0;
+
+    let knowledgeSnapshot = null;
+    let knowledgeButton = null;
+    let knowledgeOriginalTitle = '';
+    let knowledgeStyle = null;
 
     const bossDeadlines = new Map();
     const bossNativeButtons = new Map();
@@ -81,6 +86,8 @@
         const id = characterId(c);
         if (id === activeCharacterId) return;
         activeCharacterId = id;
+        knowledgeSnapshot = null;
+        restoreKnowledgeButton();
         mountListingHistory();
         if (bossRoot) setBossOpen(false);
         bossDeadlines.clear();
@@ -701,10 +708,102 @@
         finally { personalLogUIBusy(false); }
     }
 
+    function taipeiDay(time) {
+        return Math.floor((time + 8 * HOUR_MS) / (24 * HOUR_MS));
+    }
+
+    function observeKnowledge(data, sequence) {
+        const id = characterId(data?.character) ?? characterId({ id: data?.characterId });
+        if (!activeCharacterId || id !== activeCharacterId || !Number.isSafeInteger(sequence) ||
+            sequence < acceptedSequence || !positive(data?.serverTime) ||
+            (knowledgeSnapshot && (sequence <= knowledgeSnapshot.sequence ||
+                data.serverTime < knowledgeSnapshot.serverTime))) return;
+        const clock = syncClocks.get(id);
+        if (finite(clock) && data.serverTime < clock) return;
+        const k = data.knowledge;
+        if (!k || k.ready !== true || k.resetTimezone !== 'Asia/Taipei' ||
+            !Number.isInteger(k.remaining) || k.remaining < 0 || k.remaining > 1) return;
+        const r = k.round;
+        const completed = k.remaining === 0 && r?.done === true && r.index === 5;
+        const unfinished = r?.done === false && Number.isInteger(r.index) && r.index >= 0 && r.index < 5;
+        if (k.remaining === 0 && !completed && !unfinished) return;
+        knowledgeSnapshot = { sequence, serverTime: data.serverTime, receivedAt: Date.now(), completed };
+        renderKnowledgeReminder();
+    }
+
+    function knowledgeReminderState() {
+        if (!knowledgeSnapshot || !activeCharacterId) return null;
+        const time = knowledgeSnapshot.serverTime + Math.max(0, Date.now() - knowledgeSnapshot.receivedAt);
+        const hour = Math.floor(((time + 8 * HOUR_MS) % (24 * HOUR_MS)) / HOUR_MS);
+        return { pending: !knowledgeSnapshot.completed || taipeiDay(time) > taipeiDay(knowledgeSnapshot.serverTime),
+            cycle: hour >= 23 ? '3s' : hour >= 22 ? '6s' : '24s' };
+    }
+
+    function restoreKnowledgeButton() {
+        if (!knowledgeButton) return;
+        knowledgeButton.classList.remove('mta-knowledge-reminder');
+        knowledgeButton.classList.remove('mta-knowledge-urgent');
+        knowledgeButton.style.removeProperty('--mta-knowledge-cycle');
+        if (knowledgeButton.title === '今日知識王尚未完成，請完成五題') knowledgeButton.title = knowledgeOriginalTitle;
+        knowledgeButton = null;
+    }
+
+    function renderKnowledgeReminder() {
+        const state = knowledgeReminderState();
+        const button = document.getElementById?.('socialQuick');
+        if (knowledgeButton && (button !== knowledgeButton || !state?.pending)) restoreKnowledgeButton();
+        if (!button || !state?.pending) return;
+        if (!knowledgeStyle && document.head) {
+            knowledgeStyle = document.createElement('style');
+            knowledgeStyle.id = 'mta-knowledge-style';
+            knowledgeStyle.textContent = `
+                #socialQuick.mta-knowledge-reminder {
+                    color: #fff !important;
+                    animation: mta-knowledge-colors var(--mta-knowledge-cycle, 24s) linear infinite !important;
+                }
+                #socialQuick.mta-knowledge-urgent {
+                    animation: mta-knowledge-urgent 3s steps(1, end) infinite !important;
+                }
+                @keyframes mta-knowledge-urgent {
+                    0%, 100% { background-color: #b95700; border-color: #ffba59; box-shadow: 0 0 0 2px #ffba59, 0 0 20px #ffad42; }
+                    16.67% { background-color: #482600; border-color: #98602d; box-shadow: 0 0 2px #98602d; }
+                    33.33% { background-color: #bd3155; border-color: #ff8eae; box-shadow: 0 0 0 2px #ff8eae, 0 0 20px #ff7096; }
+                    50% { background-color: #491525; border-color: #91465e; box-shadow: 0 0 2px #91465e; }
+                    66.67% { background-color: #8050b7; border-color: #cca4ff; box-shadow: 0 0 0 2px #cca4ff, 0 0 20px #bc8aff; }
+                    83.33% { background-color: #2d1b45; border-color: #745290; box-shadow: 0 0 2px #745290; }
+                }
+                @keyframes mta-knowledge-colors {
+                    0%, 100% { background-color: #984500; box-shadow: 0 0 3px #ffad42; }
+                    16.67% { background-color: #b95700; box-shadow: 0 0 12px #ffad42; }
+                    33.33% { background-color: #a12b48; box-shadow: 0 0 3px #ff7096; }
+                    50% { background-color: #bd3155; box-shadow: 0 0 12px #ff7096; }
+                    66.67% { background-color: #663b9c; box-shadow: 0 0 3px #bc8aff; }
+                    83.33% { background-color: #8050b7; box-shadow: 0 0 12px #bc8aff; }
+                }
+                @media (prefers-reduced-motion: reduce) {
+                    #socialQuick.mta-knowledge-reminder {
+                        animation: none !important; background-color: #984500 !important;
+                        box-shadow: 0 0 0 3px #ffad42 !important;
+                    }
+                }`;
+            document.head.append(knowledgeStyle);
+        }
+        if (knowledgeButton !== button) {
+            knowledgeButton = button;
+            knowledgeOriginalTitle = button.title;
+        }
+        button.title = '今日知識王尚未完成，請完成五題';
+        button.style.setProperty('--mta-knowledge-cycle', state.cycle);
+        button.classList.add('mta-knowledge-reminder');
+        if (state.cycle === '3s') button.classList.add('mta-knowledge-urgent');
+        else button.classList.remove('mta-knowledge-urgent');
+    }
+
     function ingest(data, sequence) {
         void observePersonalLogs(data).catch(() => {});
         observeListings(data, sequence);
         const c = data?.character;
+        if (!c) observeKnowledge(data, sequence);
         if (!c || typeof c !== 'object' || Array.isArray(c) ||
             !['string', 'number'].includes(typeof c.id) || characterId(c) === null ||
             (typeof c.id === 'number' && !finite(c.id)) ||
@@ -719,6 +818,7 @@
         switchCharacter(c);
         character = c;
         observeBossState(data, sequence);
+        observeKnowledge(data, sequence);
     }
 
     function isGameRequest(url) {
@@ -1973,6 +2073,7 @@
 
     function tick() {
         try {
+            renderKnowledgeReminder();
             renderBossAlerts();
             renderFavoriteMaps();
             mountMarketButtons();
