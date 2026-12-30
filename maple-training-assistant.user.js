@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         楓葉練功分析助手
 // @namespace    local.maple.training
-// @version      2.2.0
-// @description  Local market tools, BOSS alerts, personal logs, favorite maps and daily quiz reminders
+// @version      2.3.0
+// @description  Local market tools, BOSS alerts, personal logs, favorite maps, daily quiz and update reminders
 // @match        https://play.szg08.com/game/*
 // @run-at       document-start
 // @grant        none
@@ -14,8 +14,93 @@
 (function () {
     'use strict';
 
-    const VERSION = '2.2.0';
+    const VERSION = '2.3.0';
     const HOUR_MS = 3600000;
+    const UPDATE_URL = 'https://raw.githubusercontent.com/harriesshen/maple-training-assistant-releases/release/maple-training-assistant.user.js';
+    const UPDATE_STORAGE_KEY = 'maple-update-check-v1';
+    let updateState = { checkedAt: null, latest: null, status: 'idle' };
+    let updatePending = null;
+    let updateNotice = null;
+    let updateLink = null;
+    let updateButton = null;
+
+    function compareVersions(left, right) {
+        const parse = value => typeof value === 'string' && /^\d+(?:\.\d+){0,3}$/.test(value) &&
+            value.length <= 64 && value.split('.').every(part => Number.isSafeInteger(Number(part)))
+            ? value.split('.').map(Number) : null;
+        const a = parse(left), b = parse(right);
+        if (!a || !b) return null;
+        for (let i = 0; i < Math.max(a.length, b.length); i++) {
+            if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0) ? 1 : -1;
+        }
+        return 0;
+    }
+
+    function readUpdateState() {
+        try {
+            const saved = JSON.parse(localStorage.getItem(UPDATE_STORAGE_KEY));
+            if (saved && Number.isFinite(saved.checkedAt) && saved.checkedAt >= 0 &&
+                saved.checkedAt <= Date.now() && ['error', 'current', 'newer'].includes(saved.status) &&
+                (saved.latest === null || compareVersions(saved.latest, VERSION) !== null) &&
+                (saved.status === 'error' || saved.latest !== null)) {
+                updateState = { checkedAt: saved.checkedAt, latest: saved.latest,
+                    status: saved.status === 'error' ? 'error' :
+                        compareVersions(saved.latest, VERSION) > 0 ? 'newer' : 'current' };
+            }
+        } catch {}
+    }
+
+    function renderUpdateNotice() {
+        if (!updateNotice) return;
+        const newer = compareVersions(updateState.latest, VERSION) > 0;
+        updateNotice.textContent = newer ? `目前版本 ${VERSION}／最新版本 ${updateState.latest}` :
+            updatePending ? `目前版本 ${VERSION}，正在檢查更新…` :
+                updateState.status === 'error' ? `目前版本 ${VERSION}，無法檢查更新，請稍後再試。` :
+                    updateState.status === 'current' ? `目前版本 ${VERSION}，未發現較新版本。` : `目前版本 ${VERSION}`;
+        updateLink.hidden = !newer;
+        updateButton.disabled = !!updatePending;
+        updateButton.textContent = updatePending ? '檢查中…' : '檢查更新（每小時一次）';
+        updateButton.title = '自動與手動檢查共用每小時限制；更新後請重新整理遊戲頁面';
+        if (bossSummary) {
+            const ready = bossAlerts().filter(row => row.status === 'ready' || row.status === 'spawned').length;
+            bossSummary.textContent = newer ? '功能 · 更新' : ready ? `功能 · ${ready}` : '功能';
+            bossSummary.setAttribute('aria-label', `功能列表，BOSS ${ready} 隻可前往${newer ? '，有新版可更新' : ''}`);
+        }
+    }
+
+    function checkForUpdates() {
+        if (updatePending) return updatePending;
+        const run = async () => {
+            readUpdateState();
+            if (updateState.checkedAt !== null && Date.now() >= updateState.checkedAt &&
+                Date.now() - updateState.checkedAt < HOUR_MS) return;
+            const previous = updateState.latest;
+            updateState = { checkedAt: Date.now(), latest: previous, status: 'error' };
+            const save = () => { try { localStorage.setItem(UPDATE_STORAGE_KEY, JSON.stringify(updateState)); } catch {} };
+            save();
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 10000);
+            try {
+                const response = await originalFetch.call(window, UPDATE_URL, { credentials: 'omit',
+                    referrerPolicy: 'no-referrer', cache: 'no-cache', redirect: 'error', signal: controller.signal });
+                if (!response.ok) throw Error('Update HTTP error');
+                const text = await response.text();
+                const header = text.match(/^\/\/ ==UserScript==\r?\n([\s\S]*?)^\/\/ ==\/UserScript==/m);
+                const versions = header?.[1].match(/^\/\/\s+@version\s+([^\r\n]+)$/gm) || [];
+                const latest = versions.length === 1 ? versions[0].replace(/^\/\/\s+@version\s+/, '').trim() : null;
+                if (text.length > 512000 || !text.startsWith('// ==UserScript==') ||
+                    compareVersions(latest, VERSION) === null) throw Error('Invalid update metadata');
+                updateState.latest = latest;
+                updateState.status = compareVersions(latest, VERSION) > 0 ? 'newer' : 'current';
+            } catch {} finally { clearTimeout(timeout); save(); }
+        };
+        updatePending = Promise.resolve().then(() => typeof navigator.locks?.request === 'function'
+            ? navigator.locks.request(UPDATE_STORAGE_KEY, run) : run()).catch(() => {
+                updateState.status = 'error';
+            }).finally(() => { updatePending = null; renderUpdateNotice(); });
+        renderUpdateNotice();
+        return updatePending;
+    }
     let activeCharacterId = null;
     let requestSequence = 0;
     let acceptedSequence = 0;
@@ -1912,6 +1997,16 @@
             featureLogButton = element('button', '個人日誌', featureMenu);
             featureLogButton.type = 'button';
             featureLogButton.onclick = () => { setFeatureView('logs'); featureBack.focus(); };
+            updateNotice = element('p', null, featureMenu);
+            updateNotice.setAttribute('role', 'status');
+            updateLink = element('a', '前往更新（安裝後重新整理遊戲）', featureMenu);
+            updateLink.href = UPDATE_URL;
+            updateLink.target = '_blank';
+            updateLink.rel = 'noopener noreferrer';
+            updateLink.style.color = '#99e7b5';
+            updateButton = element('button', '檢查更新（每小時一次）', featureMenu);
+            updateButton.type = 'button';
+            updateButton.onclick = () => { void checkForUpdates(); };
             featureLogPanel = element('div', null, panel);
             featureLogPanel.className = 'logs';
             const viewport = bossViewport();
@@ -1928,6 +2023,7 @@
         const title = ready ? `功能 · ${ready}` : '功能';
         if (bossSummary.textContent !== title) bossSummary.textContent = title;
         bossSummary.setAttribute('aria-label', `功能列表，BOSS ${ready} 隻可前往`);
+        renderUpdateNotice();
         const bossLabel = ready ? `BOSS 紀錄（${ready} 隻可前往）` : 'BOSS 紀錄';
         if (featureBossButton.textContent !== bossLabel) featureBossButton.textContent = bossLabel;
         const notices = {
@@ -2120,6 +2216,7 @@
     }
 
     if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', () => { void checkForUpdates(); }, { once: true });
         document.addEventListener(
             'DOMContentLoaded',
             tick,
@@ -2127,6 +2224,7 @@
         );
     } else {
         tick();
+        void checkForUpdates();
     }
 
     window.addEventListener('storage', event => {
