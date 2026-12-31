@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         楓葉練功分析助手
 // @namespace    local.maple.training
-// @version      2.3.0
+// @version      2.4.0
 // @description  Local market tools, BOSS alerts, personal logs, favorite maps, daily quiz and update reminders
 // @match        https://play.szg08.com/game/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '2.3.0';
+    const VERSION = '2.4.0';
     const HOUR_MS = 3600000;
     const UPDATE_URL = 'https://raw.githubusercontent.com/harriesshen/maple-training-assistant-releases/release/maple-training-assistant.user.js';
     const UPDATE_STORAGE_KEY = 'maple-update-check-v1';
@@ -106,6 +106,7 @@
     let acceptedSequence = 0;
     const syncClocks = new Map();
     let character = null;
+    let nextLevelRow = null;
     let catalog = null;
     let catalogRaw = null;
     let monsterIndex = new Map();
@@ -171,6 +172,8 @@
         const id = characterId(c);
         if (id === activeCharacterId) return;
         activeCharacterId = id;
+        nextLevelRow?.remove();
+        nextLevelRow = null;
         knowledgeSnapshot = null;
         restoreKnowledgeButton();
         mountListingHistory();
@@ -184,6 +187,67 @@
         bossTravel = null;
         bossSequence = 0;
         bossRenderKey = '';
+    }
+
+    function nextLevelEstimate() {
+        const c = character;
+        if (!c) return { status: 'no-character' };
+        if (!Number.isSafeInteger(c.lv) || c.lv < 1 || c.lv >= Number.MAX_SAFE_INTEGER ||
+            !Number.isSafeInteger(c.xp) || c.xp < 0 ||
+            !Number.isSafeInteger(c.nextXp) || c.nextXp <= 0) return { status: 'no-experience' };
+        const state = { targetLevel: c.lv + 1, remainingXp: Math.max(0, c.nextXp - c.xp), paused: c.auto === false };
+        if (!state.remainingXp) return { ...state, status: 'level-update' };
+        const report = c.sessionReport;
+        if (!report || !Number.isSafeInteger(report.activeMs) || report.activeMs < 0 ||
+            !Number.isSafeInteger(report.xp) || report.xp < 0) return { ...state, status: 'no-rate' };
+        if (!report.activeMs) return { ...state, status: 'no-time' };
+        if (!report.xp) return { ...state, status: 'no-gains' };
+        const hourlyXp = report.xp / report.activeMs * HOUR_MS;
+        const remainingMs = state.remainingXp / report.xp * report.activeMs;
+        if (!positive(remainingMs) || remainingMs > Number.MAX_SAFE_INTEGER) return { ...state, status: 'too-long' };
+        return { ...state, status: 'ready', hourlyXp, remainingMs };
+    }
+
+    function formatLevelDuration(ms) {
+        if (ms < 60000) return '不到 1 分鐘';
+        const minutes = Math.floor(ms / 60000);
+        const parts = [];
+        const days = Math.floor(minutes / 1440);
+        const hours = Math.floor(minutes / 60) % 24;
+        if (days) parts.push(`${days} 天`);
+        if (hours) parts.push(`${hours} 小時`);
+        if (minutes % 60) parts.push(`${minutes % 60} 分`);
+        return `約 ${parts.join(' ')}`;
+    }
+
+    function renderNextLevelEstimate() {
+        const totals = document.querySelector?.('dl.dashboard-totals');
+        if (nextLevelRow && nextLevelRow.parentElement !== totals) {
+            nextLevelRow.remove();
+            nextLevelRow = null;
+        }
+        if (!totals) return;
+        if (!nextLevelRow) {
+            nextLevelRow = element('div', null, totals);
+            nextLevelRow.className = 'next-level-estimate';
+            nextLevelRow.style.cursor = 'default';
+            element('dt', '預估升級', nextLevelRow);
+            element('dd', null, nextLevelRow);
+        }
+        if (totals.lastElementChild !== nextLevelRow) totals.append(nextLevelRow);
+        const state = document.getElementById?.('switching') ? { status: 'no-character' } : nextLevelEstimate();
+        const messages = { 'no-character': '等待角色資料', 'no-experience': '等待經驗資料',
+            'no-rate': '等待收益資料', 'no-time': '尚無掛機時間', 'no-gains': '尚無經驗收益',
+            'level-update': '等待升級資料更新', 'too-long': '預估時間過長' };
+        const duration = state.status === 'ready' ? formatLevelDuration(state.remainingMs) : null;
+        const text = duration ? `${state.paused ? '已停止掛機 · ' : ''}${duration}` : messages[state.status];
+        const title = duration ? `Lv.${character.lv} → Lv.${state.targetLevel}；剩餘經驗：${fmt(state.remainingXp)} EXP；` +
+            `本次掛機平均：${fmt(state.hourlyXp)} EXP／小時（本輪獲得經驗 ÷ 有效掛機時間，含離線收益）。` +
+            `${state.paused ? '已停止掛機，以下為恢復掛機後的參考耗時。' : ''}` +
+            '依本次平均速度估算剩餘有效掛機時間，實際時間會隨收益變化。' : messages[state.status];
+        const value = nextLevelRow.querySelector('dd');
+        if (value.textContent !== text) value.textContent = text;
+        if (nextLevelRow.title !== title) nextLevelRow.title = title;
     }
 
     function refreshCatalog() {
@@ -2190,6 +2254,7 @@
 
     function tick() {
         try {
+            renderNextLevelEstimate();
             renderKnowledgeReminder();
             renderBossAlerts();
             renderFavoriteMaps();
