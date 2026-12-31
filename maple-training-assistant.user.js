@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         楓葉練功分析助手
 // @namespace    local.maple.training
-// @version      2.4.1
+// @version      2.4.2
 // @description  Local market tools, BOSS alerts, personal logs, favorite maps, daily quiz and update reminders
 // @match        https://play.szg08.com/game/*
 // @run-at       document-start
@@ -14,10 +14,17 @@
 (function () {
     'use strict';
 
-    const VERSION = '2.4.1';
+    const VERSION = '2.4.2';
     const HOUR_MS = 3600000;
     const UPDATE_URL = 'https://raw.githubusercontent.com/harriesshen/maple-training-assistant-releases/release/maple-training-assistant.user.js';
     const UPDATE_STORAGE_KEY = 'maple-update-check-v1';
+    const UPDATE_ERRORS = {
+        network: '網路或瀏覽器安全限制，無法連線',
+        timeout: '連線逾時',
+        http: '公開版本伺服器回傳 HTTP 錯誤',
+        metadata: '版本資料格式無效',
+        lock: '無法取得跨分頁檢查鎖'
+    };
     let updateState = { checkedAt: null, latest: null, status: 'idle' };
     let updatePending = null;
     let updateNotice = null;
@@ -44,6 +51,7 @@
                 (saved.latest === null || compareVersions(saved.latest, VERSION) !== null) &&
                 (saved.status === 'error' || saved.latest !== null)) {
                 updateState = { checkedAt: saved.checkedAt, latest: saved.latest,
+                    error: Object.hasOwn(UPDATE_ERRORS, saved.error) ? saved.error : null,
                     status: saved.status === 'error' ? 'error' :
                         compareVersions(saved.latest, VERSION) > 0 ? 'newer' : 'current' };
             }
@@ -53,11 +61,15 @@
     function renderUpdateNotice() {
         if (!updateNotice) return;
         const newer = compareVersions(updateState.latest, VERSION) > 0;
-        updateNotice.textContent = newer ? `目前版本 ${VERSION}／最新版本 ${updateState.latest}` :
-            updatePending ? `目前版本 ${VERSION}，正在檢查更新…` :
-                updateState.status === 'error' ? `目前版本 ${VERSION}，無法檢查更新，請稍後再試。` :
-                    updateState.status === 'current' ? `目前版本 ${VERSION}，未發現較新版本。` : `目前版本 ${VERSION}`;
-        updateLink.hidden = !newer;
+        const versionText = newer ? `目前版本 ${VERSION}／最新版本 ${updateState.latest}` : `目前版本 ${VERSION}`;
+        const remaining = updateState.checkedAt === null ? 0 :
+            Math.max(0, Math.ceil((updateState.checkedAt + HOUR_MS - Date.now()) / 60000));
+        const retryText = remaining > 0 ? `；${remaining} 分鐘後可再次檢查` : '；可再次檢查';
+        updateNotice.textContent = updatePending ? `${versionText}，正在檢查更新…` :
+            updateState.status === 'error' ? `${versionText}，無法檢查更新：${UPDATE_ERRORS[updateState.error] || '原因未記錄'}${retryText}。可使用下方連結手動檢視公開版本。` :
+                updateState.status === 'current' ? `${versionText}，未發現較新版本${retryText}。` : versionText;
+        updateLink.hidden = !newer && updateState.status !== 'error';
+        updateLink.textContent = newer ? '前往更新（安裝後重新整理遊戲）' : '檢視公開版本（確認後手動安裝）';
         updateButton.disabled = !!updatePending;
         updateButton.textContent = updatePending ? '檢查中…' : '檢查更新（每小時一次）';
         updateButton.title = '自動與手動檢查共用每小時限制；更新後請重新整理遊戲頁面';
@@ -75,28 +87,34 @@
             if (updateState.checkedAt !== null && Date.now() >= updateState.checkedAt &&
                 Date.now() - updateState.checkedAt < HOUR_MS) return;
             const previous = updateState.latest;
-            updateState = { checkedAt: Date.now(), latest: previous, status: 'error' };
+            updateState = { checkedAt: Date.now(), latest: previous, status: 'error', error: null };
             const save = () => { try { localStorage.setItem(UPDATE_STORAGE_KEY, JSON.stringify(updateState)); } catch {} };
             save();
             const controller = new AbortController();
             const timeout = setTimeout(() => controller.abort(), 10000);
+            let failure = 'network';
             try {
                 const response = await originalFetch.call(window, UPDATE_URL, { credentials: 'omit',
                     referrerPolicy: 'no-referrer', cache: 'no-cache', redirect: 'error', signal: controller.signal });
-                if (!response.ok) throw Error('Update HTTP error');
+                if (!response.ok) { failure = 'http'; throw Error('Update HTTP error'); }
                 const text = await response.text();
+                failure = 'metadata';
                 const header = text.match(/^\/\/ ==UserScript==\r?\n([\s\S]*?)^\/\/ ==\/UserScript==/m);
                 const versions = header?.[1].match(/^\/\/\s+@version\s+([^\r\n]+)$/gm) || [];
                 const latest = versions.length === 1 ? versions[0].replace(/^\/\/\s+@version\s+/, '').trim() : null;
                 if (text.length > 512000 || !text.startsWith('// ==UserScript==') ||
                     compareVersions(latest, VERSION) === null) throw Error('Invalid update metadata');
                 updateState.latest = latest;
+                updateState.error = null;
                 updateState.status = compareVersions(latest, VERSION) > 0 ? 'newer' : 'current';
-            } catch {} finally { clearTimeout(timeout); save(); }
+            } catch (error) {
+                updateState.error = controller.signal.aborted || error?.name === 'AbortError' ? 'timeout' : failure;
+            } finally { clearTimeout(timeout); save(); }
         };
         updatePending = Promise.resolve().then(() => typeof navigator.locks?.request === 'function'
             ? navigator.locks.request(UPDATE_STORAGE_KEY, run) : run()).catch(() => {
                 updateState.status = 'error';
+                updateState.error = 'lock';
             }).finally(() => { updatePending = null; renderUpdateNotice(); });
         renderUpdateNotice();
         return updatePending;
