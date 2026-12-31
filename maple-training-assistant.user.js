@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         楓葉練功分析助手
 // @namespace    local.maple.training
-// @version      2.4.0
+// @version      2.4.1
 // @description  Local market tools, BOSS alerts, personal logs, favorite maps, daily quiz and update reminders
 // @match        https://play.szg08.com/game/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '2.4.0';
+    const VERSION = '2.4.1';
     const HOUR_MS = 3600000;
     const UPDATE_URL = 'https://raw.githubusercontent.com/harriesshen/maple-training-assistant-releases/release/maple-training-assistant.user.js';
     const UPDATE_STORAGE_KEY = 'maple-update-check-v1';
@@ -389,6 +389,13 @@
         const cursor = data.combatCursor;
         const solo = typeof cursor?.instanceId === 'string' && cursor.instanceId.startsWith(`solo:${c.id}:`) &&
             typeof cursor.epoch === 'string' && cursor.epoch.length > 0 && Number.isSafeInteger(cursor.order) && cursor.order >= 0;
+        const partyMembers = data.party?.members;
+        const party = typeof data.party?.code === 'string' && data.party.code.length > 0 &&
+            typeof cursor?.instanceId === 'string' && cursor.instanceId.startsWith(`party:${data.party.code}:`) &&
+            c.mapInstanceId === cursor.instanceId && typeof cursor.epoch === 'string' && cursor.epoch.length > 0 &&
+            Number.isSafeInteger(cursor.order) && cursor.order >= 0 && Array.isArray(partyMembers) &&
+            partyMembers.filter(member => member?.self === true).length === 1 &&
+            partyMembers.some(member => member?.id === c.id && member.self === true && member.mapInstanceId === cursor.instanceId);
         const streams = [];
         let skipped = 0;
         for (const field of ['log', 'experienceLog']) {
@@ -406,18 +413,44 @@
                         typeof item.mobName !== 'string' || !item.mobName) { skipped++; continue; }
                     Object.assign(row, { sourceId: item.sourceId, mobName: item.mobName, xp: item.xp });
                 } else {
-                    if (!solo || typeof item.t !== 'string' || !item.t) { skipped++; continue; }
+                    if ((!solo && !party) || typeof item.t !== 'string' || !item.t ||
+                        (party && item.sourceId !== undefined && item.sourceId !== c.id)) { skipped++; continue; }
                     row.text = item.t;
                     if (type === 'battle') {
-                        if (!Number.isSafeInteger(item.order) || item.order < 0 || item.order > cursor.order ||
-                            item.eventId !== `${cursor.instanceId}:${cursor.epoch}:${item.order}`) { skipped++; continue; }
-                        row.eventId = item.eventId;
-                        row.order = item.order;
+                        if (party) {
+                            // Party personal logs contain incoming damage without event identifiers.
+                            if (typeof c.name !== 'string' || !c.name ||
+                                !item.t.includes(` → ${c.name}：`) || item.eventId !== undefined ||
+                                partyMembers.some(member => member?.id !== c.id && member?.name === c.name)) { skipped++; continue; }
+                        } else {
+                            if (!Number.isSafeInteger(item.order) || item.order < 0 || item.order > cursor.order ||
+                                item.eventId !== `${cursor.instanceId}:${cursor.epoch}:${item.order}`) { skipped++; continue; }
+                            row.eventId = item.eventId;
+                            row.order = item.order;
+                        }
                     }
                 }
                 entries.push(row);
             }
             streams.push({ field, entries, token: delta.logs?.[field], prepend: delta.prepend?.[field] });
+        }
+        if (party && Array.isArray(data.summary?.events)) {
+            const entries = [];
+            for (const event of data.summary.events) {
+                if (!personalLogObject(event) || event.actor !== c.id) continue;
+                if (event.instanceId !== cursor.instanceId || !Number.isSafeInteger(event.at) || event.at <= 0 ||
+                    event.at > PERSONAL_LOG_MAX_TIME || !Number.isSafeInteger(event.order) || event.order < 0 ||
+                    event.order > cursor.order || event.eventId !== `${cursor.instanceId}:${cursor.epoch}:${event.order}` ||
+                    !Number.isFinite(event.damage) || event.damage < 0 ||
+                    (event.kind !== undefined && !['attack', 'burn', 'poison'].includes(event.kind))) { skipped++; continue; }
+                const mob = catalog?.mobs?.find(m => m.id === event.mob)?.name || event.mob || '怪物';
+                const skill = catalog?.skills?.find(s => s.msId === event.skill)?.name ||
+                    ({ burn: '燃燒', poison: '中毒' }[event.kind]) || '攻擊';
+                entries.push({ characterId: c.id, type: 'battle', time: event.at, eventId: event.eventId,
+                    order: event.order, text: `${c.name || c.id} ${skill} → ${mob}：${event.damage} 傷害` });
+            }
+            // Summary event IDs are independent of character.log delta tokens.
+            streams.push({ field: 'partyEvents', entries });
         }
         return { id: c.id, name: typeof c.name === 'string' ? c.name : c.id, serverTime: data.serverTime, streams, skipped };
     }
