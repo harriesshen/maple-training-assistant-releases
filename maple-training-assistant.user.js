@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         楓葉練功分析助手
 // @namespace    local.maple.training
-// @version      2.5.1
+// @version      2.5.2
 // @description  Local inventory and warehouse badges, market tools, BOSS alerts, personal logs and reminders
 // @match        https://play.szg08.com/game/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '2.5.1';
+    const VERSION = '2.5.2';
     const HOUR_MS = 3600000;
     const UPDATE_URL = 'https://raw.githubusercontent.com/harriesshen/maple-training-assistant-releases/release/maple-training-assistant.user.js';
     const UPDATE_STORAGE_KEY = 'maple-update-check-v1';
@@ -1363,10 +1363,8 @@
         #bagGrid .bag-slot:focus-visible .mta-ownership-description { width: max-content; max-width: 260px;
             height: auto; clip-path: none; white-space: normal; left: 0; top: 100%; padding: 5px 7px;
             border-radius: 4px; background: #25332f; color: #fff; font: 12px/1.4 sans-serif; z-index: 20; }
-        [data-maple-ownership-detail] { font-size: 12px; line-height: 1.5; color: #52665c; margin: 6px 0; }
     `;
     const itemOwnershipSlots = new Map();
-    const itemOwnershipDetails = new Map();
     let itemOwnershipOwner = null;
     let itemOwnershipView = null;
     let itemOwnershipRevision = 0;
@@ -1401,64 +1399,20 @@
         }).catch(() => {});
     }
 
-    function identifyOwnershipTarget(root, snapshot, slot = false) {
-        const attr = name => root.getAttribute?.(name);
-        const uid = slot ? attr('data-bag-uid') :
-            root.querySelector?.('[data-details-key]')?.getAttribute('data-details-key')?.replace(/^gear-/, '');
-        if (slot) {
-            const itemKey = attr('data-bag-item');
-            if (itemKey) return { kind: 'item', key: itemKey };
-            if (attr('data-bag-gear')) {
-                const g = snapshot?.fields?.equipmentBag?.value?.find(g => g.uid === uid);
-                return g ? { kind: 'gear', itemId: g.itemId } : null;
-            }
-            if (attr('data-bag-cash')) {
-                const cash = snapshot?.fields?.cashBag?.value?.find(g => g.uid === uid);
-                return cash ? { kind: 'cash', key: cash.key } : null;
-            }
-            return null;
+    function identifyOwnershipTarget(slot, snapshot) {
+        const attr = name => slot.getAttribute?.(name);
+        const uid = attr('data-bag-uid');
+        const itemKey = attr('data-bag-item');
+        if (itemKey) return { kind: 'item', key: itemKey };
+        if (attr('data-bag-gear')) {
+            const gear = snapshot?.fields?.equipmentBag?.value?.find(row => row.uid === uid);
+            return gear ? { kind: 'gear', itemId: gear.itemId } : null;
         }
-        if (root.id === 'bagTransferForm') {
-            if (attr('data-character-id') && attr('data-character-id') !== activeCharacterId) return null;
-            return attr('data-item-key') ? { kind: 'item', key: attr('data-item-key') } : null;
+        if (attr('data-bag-cash')) {
+            const cash = snapshot?.fields?.cashBag?.value?.find(row => row.uid === uid);
+            return cash ? { kind: 'cash', key: cash.key } : null;
         }
-        if (uid) {
-            const instances = [...(snapshot?.fields?.equipmentBag?.value || []),
-                ...(snapshot?.fields?.warehouseGear?.value || []),
-                ...Object.values(snapshot?.fields?.gear?.value || {}).filter(Boolean)];
-            const gear = instances.find(g => g.uid === uid);
-            if (gear) return { kind: 'gear', itemId: gear.itemId };
-        }
-        const stackUid = root.querySelector?.('[data-inventory-single-lock]')?.getAttribute('data-inventory-single-lock');
-        const stack = snapshot?.fields?.inventoryStacks?.value?.find(row => row.uid === stackUid);
-        if (stack) return { kind: 'item', key: stack.key };
-        const cashDialog = root.id === 'dialogBody';
-        const heading = root.querySelector?.('.compact-gear-heading') || root.querySelector?.('.bag-detail-head');
-        const nameNode = heading?.querySelector('.gear-name') || heading?.querySelector('h2') ||
-            (cashDialog ? root.querySelector('h2') || root.querySelector('h3') : null);
-        const name = nameNode?.textContent.trim();
-        const image = (heading?.querySelector('img') || (cashDialog ? root.querySelector('.row img') : null))?.getAttribute('src');
-        if (!name || !image) return null;
-        const candidates = [];
-        for (const [key, item] of Object.entries(catalog?.items || {})) {
-            if (item.name === name && marketIconsMatch(image, item.icon)) candidates.push({ kind: 'item', key });
-        }
-        for (const item of Object.values(catalog?.equipment || {})) {
-            if (item.name === name && marketIconsMatch(image, item.icon)) candidates.push({ kind: 'gear', itemId: item.id });
-        }
-        for (const g of [...(snapshot?.fields?.equipmentBag?.value || []),
-            ...(snapshot?.fields?.warehouseGear?.value || []),
-            ...Object.values(snapshot?.fields?.gear?.value || {}).filter(Boolean)]) {
-            const count = Number(g.successes);
-            const displayName = Number.isSafeInteger(count) && count > 0 ?
-                String(g.name ?? '').replace(/\s*(?:\([+＋]\d+\)|[+＋]\d+)\s*$/u, '') + ' +' + count : g.name;
-            if (displayName === name && marketIconsMatch(image, g.icon)) candidates.push({ kind: 'gear', itemId: g.itemId });
-        }
-        if (cashDialog) for (const item of [...(catalog?.gachaCosmetics || []), ...(catalog?.cosmetics || [])]) {
-            if (item.name === name && marketIconsMatch(image, item.icon)) candidates.push({ kind: 'cash', key: String(item.id) });
-        }
-        const unique = [...new Map(candidates.map(target => [JSON.stringify(target), target])).values()];
-        return unique.length === 1 ? unique[0] : null;
+        return null;
     }
 
     function positionOwnershipBadge(slot, record) {
@@ -1492,10 +1446,6 @@
         if (typeof document.querySelectorAll !== 'function') return;
         const slots = [...document.querySelectorAll('#bagGrid .bag-slot[data-bag-uid]')]
             .filter(n => n.getAttribute?.('data-bag-uid') && !n.classList?.contains('worn') && !n.classList?.contains('empty'));
-        const details = [...document.querySelectorAll('.classic-gear-tooltip.compact-gear, #dialogBody .bag-detail, #dialogBody #bagTransferForm')]
-            .filter(n => typeof n.prepend === 'function');
-        const dialog = document.getElementById?.('dialogBody');
-        if (typeof dialog?.prepend === 'function' && dialog.querySelector('#warehouseCashTake, #instanceWear, #wearCashItem')) details.push(dialog);
         for (const [slot, record] of itemOwnershipSlots) {
             if (activeCharacterId && slots.includes(slot) && slot.isConnected && record.holder.parentElement === slot) continue;
             record.holder.remove();
@@ -1503,11 +1453,7 @@
             if (ids) slot.setAttribute('aria-describedby', ids); else slot.removeAttribute('aria-describedby');
             itemOwnershipSlots.delete(slot);
         }
-        for (const [root, label] of itemOwnershipDetails) {
-            if (activeCharacterId && details.includes(root) && root.isConnected && label.isConnected) continue;
-            label.remove(); itemOwnershipDetails.delete(root);
-        }
-        if (!activeCharacterId || (!slots.length && !details.length)) return;
+        if (!activeCharacterId || !slots.length) return;
         if (itemOwnershipOwner !== activeCharacterId) {
             itemOwnershipOwner = activeCharacterId; itemOwnershipView = null; itemOwnershipLoadingFor = null; itemOwnershipRevision++;
         }
@@ -1526,23 +1472,12 @@
                 slot.setAttribute('aria-describedby', [slot.getAttribute('aria-describedby'), description.id].filter(Boolean).join(' '));
                 record = { holder, badge, description }; itemOwnershipSlots.set(slot, record);
             }
-            const counts = itemOwnershipCounts(snapshot, identifyOwnershipTarget(slot, snapshot, true));
+            const counts = itemOwnershipCounts(snapshot, identifyOwnershipTarget(slot, snapshot));
             const symbol = counts.symbol === '倉' ? '倉' : '';
             if (record.badge.textContent !== symbol) record.badge.textContent = symbol;
             if (record.description.textContent !== counts.text) record.description.textContent = counts.text;
             if (symbol) positionOwnershipBadge(slot, record);
             else record.holder.hidden = true;
-        }
-        for (const root of details) {
-            let label = itemOwnershipDetails.get(root);
-            if (!label) {
-                label = document.createElement('p'); label.dataset.mapleOwnershipDetail = 'true';
-                const heading = root.querySelector('.compact-gear-heading') || root.querySelector('.bag-detail-head');
-                if (typeof heading?.after === 'function') heading.after(label); else root.prepend(label);
-                itemOwnershipDetails.set(root, label);
-            }
-            const counts = itemOwnershipCounts(snapshot, identifyOwnershipTarget(root, snapshot));
-            if (label.textContent !== counts.text) label.textContent = counts.text;
         }
         loadItemOwnershipView();
     }
