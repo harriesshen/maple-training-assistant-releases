@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         楓葉練功分析助手
 // @namespace    local.maple.training
-// @version      2.5.0
+// @version      2.5.1
 // @description  Local inventory and warehouse badges, market tools, BOSS alerts, personal logs and reminders
 // @match        https://play.szg08.com/game/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '2.5.0';
+    const VERSION = '2.5.1';
     const HOUR_MS = 3600000;
     const UPDATE_URL = 'https://raw.githubusercontent.com/harriesshen/maple-training-assistant-releases/release/maple-training-assistant.user.js';
     const UPDATE_STORAGE_KEY = 'maple-update-check-v1';
@@ -1357,8 +1357,6 @@
             width: 14px; height: 14px; box-sizing: border-box; display: grid; place-items: center;
             border: 1px solid #548575; border-radius: 4px; background: #edf8ee; color: #175238;
             font: 700 11px/1 sans-serif; text-shadow: none; z-index: 2; pointer-events: none; }
-        [data-maple-ownership-badge][data-state="absent"] { background: #f0f2f4; color: #56616b; border-color: #8b959e; }
-        [data-maple-ownership-badge][data-state="unknown"] { background: #fff3d8; color: #775114; border-color: #ba9451; }
         .mta-ownership-description { position: absolute; width: 1px; height: 1px; overflow: hidden;
             clip-path: inset(50%); white-space: nowrap; pointer-events: none; }
         #bagGrid .bag-slot:hover .mta-ownership-description,
@@ -1529,11 +1527,11 @@
                 record = { holder, badge, description }; itemOwnershipSlots.set(slot, record);
             }
             const counts = itemOwnershipCounts(snapshot, identifyOwnershipTarget(slot, snapshot, true));
-            if (record.badge.textContent !== counts.symbol) record.badge.textContent = counts.symbol;
-            const state = counts.symbol === '倉' ? 'present' : counts.symbol === '－' ? 'absent' : 'unknown';
-            if (record.badge.dataset.state !== state) record.badge.dataset.state = state;
+            const symbol = counts.symbol === '倉' ? '倉' : '';
+            if (record.badge.textContent !== symbol) record.badge.textContent = symbol;
             if (record.description.textContent !== counts.text) record.description.textContent = counts.text;
-            positionOwnershipBadge(slot, record);
+            if (symbol) positionOwnershipBadge(slot, record);
+            else record.holder.hidden = true;
         }
         for (const root of details) {
             let label = itemOwnershipDetails.get(root);
