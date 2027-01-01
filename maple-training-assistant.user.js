@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         楓葉練功分析助手
 // @namespace    local.maple.training
-// @version      2.4.2
-// @description  Local market tools, BOSS alerts, personal logs, favorite maps, daily quiz and update reminders
+// @version      2.5.0
+// @description  Local inventory and warehouse badges, market tools, BOSS alerts, personal logs and reminders
 // @match        https://play.szg08.com/game/*
 // @run-at       document-start
 // @grant        none
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '2.4.2';
+    const VERSION = '2.5.0';
     const HOUR_MS = 3600000;
     const UPDATE_URL = 'https://raw.githubusercontent.com/harriesshen/maple-training-assistant-releases/release/maple-training-assistant.user.js';
     const UPDATE_STORAGE_KEY = 'maple-update-check-v1';
@@ -190,6 +190,7 @@
         const id = characterId(c);
         if (id === activeCharacterId) return;
         activeCharacterId = id;
+        resetItemOwnershipView();
         nextLevelRow?.remove();
         nextLevelRow = null;
         knowledgeSnapshot = null;
@@ -1020,6 +1021,534 @@
         else button.classList.remove('mta-knowledge-urgent');
     }
 
+    const ITEM_CORE_FIELDS = ['inventory', 'inventoryStacks', 'equipmentBag', 'cashBag',
+        'warehouse', 'warehouseGear', 'warehouseCash'];
+    const ITEM_FIELDS = [...ITEM_CORE_FIELDS, 'gear', 'cashEquipped', 'cashOwned', 'cashOwnedLocks'];
+    const itemSnapshots = new Map();
+    const itemSequences = new Map();
+    const itemDirty = new Set();
+    const itemSessionChecks = new Map();
+    let itemDatabasePromise = null;
+    let itemSnapshotQueue = Promise.resolve();
+
+    const itemCopy = value => JSON.parse(JSON.stringify(value));
+    const itemObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+    const itemOwn = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
+
+    function validItemTree(value, depth = 0) {
+        if (depth > 30) return false;
+        if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
+        if (typeof value === 'number') return finite(value);
+        if (typeof value !== 'object') return false;
+        return Object.entries(value).every(([key, child]) =>
+            !['__proto__', 'constructor', 'prototype'].includes(key) && validItemTree(child, depth + 1));
+    }
+
+    function validItemField(key, value) {
+        if (!validItemTree(value)) return false;
+        const quantity = n => Number.isSafeInteger(n) && n >= 0;
+        const identity = id => (typeof id === 'string' && id.length > 0) ||
+            (Number.isSafeInteger(id) && id >= 0);
+        const gear = g => itemObject(g) && typeof g.uid === 'string' && !!g.uid &&
+            Number.isSafeInteger(g.itemId) && g.itemId > 0 && itemObject(g.stats) &&
+            Object.values(g.stats).every(finite);
+        if (['inventory', 'warehouse'].includes(key)) {
+            return itemObject(value) && Object.values(value).every(quantity);
+        }
+        if (['equipmentBag', 'warehouseGear', 'inventoryStacks', 'cashBag', 'warehouseCash'].includes(key)) {
+            if (!Array.isArray(value)) return false;
+            const uids = new Set();
+            return value.every(row => {
+                if (!itemObject(row) || typeof row.uid !== 'string' || !row.uid || uids.has(row.uid)) return false;
+                uids.add(row.uid);
+                if (['equipmentBag', 'warehouseGear'].includes(key)) return gear(row);
+                if (typeof row.key !== 'string' || !row.key) return false;
+                return key !== 'inventoryStacks' || (quantity(row.qty) && row.qty > 0);
+            });
+        }
+        if (key === 'gear') return itemObject(value) && Object.values(value).every(g => g === null || gear(g));
+        if (key === 'cashOwned') return Array.isArray(value) && value.every(identity);
+        if (key === 'cashOwnedLocks') return itemObject(value) && Object.values(value).every(v => typeof v === 'boolean');
+        return key === 'cashEquipped' && itemObject(value) && Object.values(value).every(v => v === null || identity(v));
+    }
+
+    function emptyItemSnapshot(id) {
+        return { schemaVersion: 1, characterId: id,
+            fields: Object.fromEntries(ITEM_FIELDS.map(key => [key, { status: 'unknown', observedServerTime: -1 }])),
+            persistence: { state: 'memory' } };
+    }
+
+    function itemPacketIdentity(data, sequence) {
+        const c = data?.character;
+        if (!itemObject(c) || !['string', 'number'].includes(typeof c.id) ||
+            (typeof c.id === 'number' && !Number.isSafeInteger(c.id)) || characterId(c) === null ||
+            !Number.isSafeInteger(data.serverTime) || data.serverTime < 0 ||
+            !Number.isSafeInteger(sequence) || sequence < 0) return null;
+        const id = characterId(c);
+        if (data.viewDelta?.characterId != null && String(data.viewDelta.characterId) !== id) return null;
+        return id;
+    }
+
+    function mergeItemPacket(snapshot, data) {
+        const next = itemCopy(snapshot);
+        const time = data.serverTime;
+        const supported = data.viewDelta?.version === 1;
+        const omitted = Array.isArray(data.viewDelta?.omitted) ? data.viewDelta.omitted : [];
+        for (const key of ITEM_FIELDS) {
+            const old = next.fields[key];
+            if (time < old.observedServerTime) continue;
+            const source = ['cashOwned', 'cashOwnedLocks'].includes(key) ? data : data.character;
+            const present = itemOwn(source, key);
+            const token = supported && typeof data.viewDelta?.parts?.[key] === 'string' &&
+                data.viewDelta.parts[key] ? data.viewDelta.parts[key] : null;
+            const field = { ...old, observedServerTime: time };
+            if (present && (omitted.includes(key) || !validItemField(key, source[key]))) {
+                field.status = 'invalid';
+            } else if (present) {
+                const value = source[key];
+                const conflict = time === old.observedServerTime && itemOwn(old, 'value') &&
+                    (JSON.stringify(old.value) !== JSON.stringify(value) ||
+                        (token && old.token && token !== old.token));
+                if (conflict || (time === old.observedServerTime && ['invalid', 'stale'].includes(old.status))) {
+                    field.status = 'stale';
+                } else {
+                    const unchanged = itemOwn(old, 'value') && token === old.token &&
+                        JSON.stringify(old.value) === JSON.stringify(value);
+                    Object.assign(field, { value: itemCopy(value), token,
+                        valueServerTime: unchanged ? old.valueServerTime : time,
+                        verifiedServerTime: time, status: 'confirmed' });
+                }
+            } else if (itemOwn(old, 'value')) {
+                const matches = omitted.includes(key) && token && token === old.token;
+                field.status = matches && !(time === old.observedServerTime && old.status !== 'confirmed') ?
+                    'confirmed' : 'stale';
+                if (field.status === 'confirmed') field.verifiedServerTime = time;
+            }
+            next.fields[key] = field;
+        }
+        return next;
+    }
+
+    function openItemDatabase() {
+        if (itemDatabasePromise) return itemDatabasePromise;
+        itemDatabasePromise = new Promise((resolve, reject) => {
+            let failed = false;
+            const request = indexedDB.open('maple-item-snapshots', 1);
+            request.onupgradeneeded = () => {
+                for (const name of ['snapshots', 'checks']) {
+                    if (!request.result.objectStoreNames.contains(name)) {
+                        request.result.createObjectStore(name, { keyPath: 'characterId' });
+                    }
+                }
+            };
+            request.onsuccess = () => {
+                const db = request.result;
+                if (failed) { db.close(); return; }
+                db.onversionchange = () => { db.close(); itemDatabasePromise = null; };
+                resolve(db);
+            };
+            request.onerror = () => reject(request.error || Error('Item storage unavailable'));
+            request.onblocked = () => { failed = true; reject(Error('Item storage blocked')); };
+        }).catch(error => { itemDatabasePromise = null; throw error; });
+        return itemDatabasePromise;
+    }
+
+    function itemStoredParts(snapshot) {
+        const contents = { schemaVersion: 1, characterId: snapshot.characterId, fields: {} };
+        const checks = { characterId: snapshot.characterId, fields: {} };
+        for (const key of ITEM_FIELDS) {
+            const { observedServerTime, verifiedServerTime, ...field } = snapshot.fields[key];
+            contents.fields[key] = field;
+            checks.fields[key] = { observedServerTime, ...(verifiedServerTime == null ? {} : { verifiedServerTime }) };
+        }
+        return { contents, checks };
+    }
+
+    function itemRestore(id, contents, checks) {
+        const result = emptyItemSnapshot(id);
+        if (contents?.schemaVersion !== 1 || contents.characterId !== id || !itemObject(contents.fields)) return result;
+        for (const key of ITEM_FIELDS) {
+            const field = contents.fields[key], clock = checks?.characterId === id ? checks.fields?.[key] : null;
+            if (!itemObject(field)) continue;
+            if (itemOwn(field, 'value') && (!validItemField(key, field.value) ||
+                !Number.isSafeInteger(field.valueServerTime) || field.valueServerTime < 0)) continue;
+            result.fields[key] = { ...itemCopy(field), observedServerTime:
+                Number.isSafeInteger(clock?.observedServerTime) ? clock.observedServerTime : field.valueServerTime ?? -1 };
+            if (Number.isSafeInteger(clock?.verifiedServerTime)) result.fields[key].verifiedServerTime = clock.verifiedServerTime;
+        }
+        result.persistence = { state: 'saved' };
+        return result;
+    }
+
+    function itemStorageTransaction(db, id, mode, transform) {
+        return new Promise((resolve, reject) => {
+            const tx = db.transaction(['snapshots', 'checks'], mode);
+            let contents, checks, completed = 0, result, failure;
+            tx.oncomplete = () => resolve(result);
+            tx.onabort = () => reject(failure || tx.error || Error('Item save interrupted'));
+            tx.onerror = () => { failure ||= tx.error; };
+            const loaded = () => {
+                if (++completed !== 2) return;
+                try {
+                    const old = itemRestore(id, contents, checks);
+                    result = transform ? transform(old) : old;
+                    if (mode === 'readwrite') {
+                        const parts = itemStoredParts(result);
+                        if (JSON.stringify(parts.contents) !== JSON.stringify(contents)) tx.objectStore('snapshots').put(parts.contents);
+                        if (JSON.stringify(parts.checks) !== JSON.stringify(checks)) tx.objectStore('checks').put(parts.checks);
+                    }
+                } catch (error) { failure = error; tx.abort(); }
+            };
+            const a = tx.objectStore('snapshots').get(id);
+            const b = tx.objectStore('checks').get(id);
+            a.onsuccess = () => { contents = a.result; loaded(); };
+            b.onsuccess = () => { checks = b.result; loaded(); };
+        });
+    }
+
+    function mergeUnsavedItems(disk, memory) {
+        if (!memory) return disk;
+        const result = itemCopy(disk);
+        for (const key of ITEM_FIELDS) {
+            const a = result.fields[key], b = memory.fields[key];
+            if (b.observedServerTime > a.observedServerTime) {
+                if (itemOwn(a, 'value') && (!itemOwn(b, 'value') || b.valueServerTime < a.valueServerTime)) {
+                    result.fields[key] = { ...a, observedServerTime: b.observedServerTime,
+                        status: b.status === 'invalid' ? 'invalid' : 'stale' };
+                } else result.fields[key] = itemCopy(b);
+            }
+            else if (b.observedServerTime === a.observedServerTime && itemOwn(b, 'value')) {
+                if (!itemOwn(a, 'value')) result.fields[key] = itemCopy(b);
+                else if (JSON.stringify(a.value) !== JSON.stringify(b.value) || a.token !== b.token) a.status = 'stale';
+                else if (b.status !== 'confirmed') a.status = b.status;
+            }
+        }
+        return result;
+    }
+
+    function confirmItemSession(id, snapshot, packet) {
+        const checks = itemSessionChecks.get(id) || new Map();
+        for (const key of ITEM_FIELDS) {
+            const field = snapshot.fields[key];
+            if (field.status === 'confirmed' && field.verifiedServerTime === packet.serverTime) {
+                checks.set(key, { time: field.verifiedServerTime, valueTime: field.valueServerTime, token: field.token });
+            }
+        }
+        itemSessionChecks.set(id, checks);
+    }
+
+    function observeItemSnapshot(data, sequence) {
+        const id = itemPacketIdentity(data, sequence);
+        if (!id || sequence <= (itemSequences.get(id) ?? -1)) return Promise.resolve();
+        itemSequences.set(id, sequence);
+        const packet = { serverTime: data.serverTime, character: { id },
+            viewDelta: data.viewDelta ? itemCopy(data.viewDelta) : undefined };
+        // Keep only item data, validating before cloning can normalize invalid numbers.
+        for (const key of ITEM_FIELDS) {
+            const source = ['cashOwned', 'cashOwnedLocks'].includes(key) ? data : data.character;
+            if (itemOwn(source, key)) {
+                (['cashOwned', 'cashOwnedLocks'].includes(key) ? packet : packet.character)[key] =
+                    validItemField(key, source[key]) ? itemCopy(source[key]) : null;
+            }
+        }
+        const work = async () => {
+            let next;
+            try {
+                const db = await openItemDatabase();
+                next = await itemStorageTransaction(db, id, 'readwrite', disk => {
+                    const baseline = itemDirty.has(id) ? mergeUnsavedItems(disk, itemSnapshots.get(id)) : disk;
+                    next = mergeItemPacket(baseline, packet);
+                    return next;
+                });
+                next.persistence = { state: 'saved' };
+                itemDirty.delete(id);
+            } catch {
+                next ||= mergeItemPacket(itemSnapshots.get(id) || emptyItemSnapshot(id), packet);
+                next.persistence = { state: 'error', error: 'Item data is only available in this tab' };
+                itemDirty.add(id);
+            }
+            confirmItemSession(id, next, packet);
+            itemSnapshots.set(id, next);
+            publishItemOwnershipView(id, next);
+        };
+        itemSnapshotQueue = itemSnapshotQueue.then(work);
+        return itemSnapshotQueue;
+    }
+
+    function readItemSnapshot(id) {
+        const work = async () => {
+            if (typeof id !== 'string' || !id) return null;
+            if (!itemDirty.has(id)) {
+                try {
+                    const db = await openItemDatabase();
+                    const loaded = await itemStorageTransaction(db, id, 'readonly');
+                    itemSnapshots.set(id, loaded);
+                } catch {
+                    const memory = itemSnapshots.get(id) || emptyItemSnapshot(id);
+                    memory.persistence = { state: 'error', error: 'Item storage unavailable' };
+                    itemSnapshots.set(id, memory);
+                }
+            }
+            return itemSnapshotView(itemSnapshots.get(id) || emptyItemSnapshot(id));
+        };
+        const result = itemSnapshotQueue.then(work);
+        itemSnapshotQueue = result.then(() => {});
+        return result;
+    }
+
+    function invalidateItemSession(id, sequence) {
+        itemSnapshotQueue = itemSnapshotQueue.then(() => {
+            for (const owner of id ? [id] : itemSessionChecks.keys()) {
+                if (sequence >= (itemSequences.get(owner) ?? -1)) {
+                    itemSessionChecks.delete(owner);
+                    publishItemOwnershipView(owner, itemSnapshots.get(owner));
+                }
+            }
+        });
+    }
+
+    function itemSnapshotView(snapshot) {
+        const result = itemCopy(snapshot);
+        const checks = itemSessionChecks.get(result.characterId);
+        for (const key of ITEM_FIELDS) {
+            const field = result.fields[key], check = checks?.get(key);
+            if (field.status === 'confirmed' && (!check || check.time < field.verifiedServerTime ||
+                check.valueTime !== field.valueServerTime || check.token !== field.token)) field.status = 'stale';
+        }
+        result.complete = ITEM_CORE_FIELDS.every(key => result.fields[key].status === 'confirmed');
+        return result;
+    }
+
+    function itemOwnershipCounts(snapshot, target) {
+        const known = target && ((target.kind === 'gear' && Number.isSafeInteger(target.itemId) && target.itemId > 0) ||
+            (['item', 'cash'].includes(target.kind) && typeof target.key === 'string' && !!target.key));
+        const unknown = () => ({ qty: null, status: 'unknown' });
+        if (!known) return { bag: unknown(), warehouse: unknown(), symbol: '？', text: '無法確認物品' };
+        const names = target.kind === 'item' ? ['inventory', 'warehouse'] :
+            target.kind === 'gear' ? ['equipmentBag', 'warehouseGear'] : ['cashBag', 'warehouseCash'];
+        const side = key => {
+            const field = snapshot?.fields?.[key];
+            if (!field || !itemOwn(field, 'value')) return { qty: null, status: field?.status || 'unknown' };
+            const qty = target.kind === 'item' ? (field.value[target.key] ?? 0) :
+                field.value.filter(row => target.kind === 'gear' ? row.itemId === target.itemId : row.key === target.key).length;
+            return { qty, status: field.status };
+        };
+        const bag = side(names[0]), warehouse = side(names[1]);
+        const legacyCash = target.kind === 'cash' && (snapshot?.fields?.cashOwned?.status !== 'confirmed' ||
+            snapshot.fields.cashOwned.value?.length !== 0);
+        if (legacyCash && bag.status === 'confirmed') bag.status = 'stale';
+        const label = (name, value) => value.qty === null ? `${name}：${value.status === 'invalid' ? '資料異常' : '待同步'}` :
+            `${name} ×${value.qty}${value.status === 'confirmed' ? '' :
+                value.status === 'invalid' ? '（資料異常／待確認）' : '（待確認）'}`;
+        const unsaved = snapshot?.persistence?.state !== 'saved';
+        const symbol = warehouse.status === 'confirmed' && warehouse.qty !== null && !unsaved ?
+            (warehouse.qty > 0 ? '倉' : '－') : '？';
+        const text = `${label('背包', bag)}｜${label('倉庫', warehouse)}` +
+            (target.kind === 'gear' ? '｜同型裝備，不區分能力' : '') +
+            (legacyCash ? '｜點裝資料待確認' : '') + (unsaved ? '｜尚未保存' : '');
+        return { bag, warehouse, symbol, text };
+    }
+
+    const itemOwnershipCss = `
+        #bagGrid .bag-slot { position: relative; }
+        [data-maple-ownership] { position: absolute; inset: 0; pointer-events: none; }
+        [data-maple-ownership][hidden] { display: none !important; }
+        [data-maple-ownership-badge] { position: absolute; left: 2px; bottom: 2px;
+            width: 14px; height: 14px; box-sizing: border-box; display: grid; place-items: center;
+            border: 1px solid #548575; border-radius: 4px; background: #edf8ee; color: #175238;
+            font: 700 11px/1 sans-serif; text-shadow: none; z-index: 2; pointer-events: none; }
+        [data-maple-ownership-badge][data-state="absent"] { background: #f0f2f4; color: #56616b; border-color: #8b959e; }
+        [data-maple-ownership-badge][data-state="unknown"] { background: #fff3d8; color: #775114; border-color: #ba9451; }
+        .mta-ownership-description { position: absolute; width: 1px; height: 1px; overflow: hidden;
+            clip-path: inset(50%); white-space: nowrap; pointer-events: none; }
+        #bagGrid .bag-slot:hover .mta-ownership-description,
+        #bagGrid .bag-slot:focus-visible .mta-ownership-description { width: max-content; max-width: 260px;
+            height: auto; clip-path: none; white-space: normal; left: 0; top: 100%; padding: 5px 7px;
+            border-radius: 4px; background: #25332f; color: #fff; font: 12px/1.4 sans-serif; z-index: 20; }
+        [data-maple-ownership-detail] { font-size: 12px; line-height: 1.5; color: #52665c; margin: 6px 0; }
+    `;
+    const itemOwnershipSlots = new Map();
+    const itemOwnershipDetails = new Map();
+    let itemOwnershipOwner = null;
+    let itemOwnershipView = null;
+    let itemOwnershipRevision = 0;
+    let itemOwnershipLoadingFor = null;
+    let itemOwnershipLoad = Promise.resolve();
+    let itemOwnershipLabelId = 0;
+
+    function resetItemOwnershipView() {
+        itemOwnershipOwner = activeCharacterId;
+        itemOwnershipView = null;
+        itemOwnershipLoadingFor = null;
+        itemOwnershipRevision++;
+        try { mountItemOwnershipLabels(); } catch {}
+    }
+
+    function publishItemOwnershipView(id, snapshot) {
+        if (id !== activeCharacterId || !snapshot) return;
+        itemOwnershipRevision++;
+        itemOwnershipOwner = id;
+        itemOwnershipView = itemSnapshotView(snapshot);
+        try { mountItemOwnershipLabels(); } catch {}
+    }
+
+    function loadItemOwnershipView() {
+        const id = activeCharacterId, revision = itemOwnershipRevision;
+        if (!id || itemOwnershipView || itemOwnershipLoadingFor === revision) return;
+        itemOwnershipLoadingFor = revision;
+        itemOwnershipLoad = readItemSnapshot(id).then(snapshot => {
+            if (activeCharacterId !== id || itemOwnershipRevision !== revision) return;
+            itemOwnershipView = snapshot;
+            mountItemOwnershipLabels();
+        }).catch(() => {});
+    }
+
+    function identifyOwnershipTarget(root, snapshot, slot = false) {
+        const attr = name => root.getAttribute?.(name);
+        const uid = slot ? attr('data-bag-uid') :
+            root.querySelector?.('[data-details-key]')?.getAttribute('data-details-key')?.replace(/^gear-/, '');
+        if (slot) {
+            const itemKey = attr('data-bag-item');
+            if (itemKey) return { kind: 'item', key: itemKey };
+            if (attr('data-bag-gear')) {
+                const g = snapshot?.fields?.equipmentBag?.value?.find(g => g.uid === uid);
+                return g ? { kind: 'gear', itemId: g.itemId } : null;
+            }
+            if (attr('data-bag-cash')) {
+                const cash = snapshot?.fields?.cashBag?.value?.find(g => g.uid === uid);
+                return cash ? { kind: 'cash', key: cash.key } : null;
+            }
+            return null;
+        }
+        if (root.id === 'bagTransferForm') {
+            if (attr('data-character-id') && attr('data-character-id') !== activeCharacterId) return null;
+            return attr('data-item-key') ? { kind: 'item', key: attr('data-item-key') } : null;
+        }
+        if (uid) {
+            const instances = [...(snapshot?.fields?.equipmentBag?.value || []),
+                ...(snapshot?.fields?.warehouseGear?.value || []),
+                ...Object.values(snapshot?.fields?.gear?.value || {}).filter(Boolean)];
+            const gear = instances.find(g => g.uid === uid);
+            if (gear) return { kind: 'gear', itemId: gear.itemId };
+        }
+        const stackUid = root.querySelector?.('[data-inventory-single-lock]')?.getAttribute('data-inventory-single-lock');
+        const stack = snapshot?.fields?.inventoryStacks?.value?.find(row => row.uid === stackUid);
+        if (stack) return { kind: 'item', key: stack.key };
+        const cashDialog = root.id === 'dialogBody';
+        const heading = root.querySelector?.('.compact-gear-heading') || root.querySelector?.('.bag-detail-head');
+        const nameNode = heading?.querySelector('.gear-name') || heading?.querySelector('h2') ||
+            (cashDialog ? root.querySelector('h2') || root.querySelector('h3') : null);
+        const name = nameNode?.textContent.trim();
+        const image = (heading?.querySelector('img') || (cashDialog ? root.querySelector('.row img') : null))?.getAttribute('src');
+        if (!name || !image) return null;
+        const candidates = [];
+        for (const [key, item] of Object.entries(catalog?.items || {})) {
+            if (item.name === name && marketIconsMatch(image, item.icon)) candidates.push({ kind: 'item', key });
+        }
+        for (const item of Object.values(catalog?.equipment || {})) {
+            if (item.name === name && marketIconsMatch(image, item.icon)) candidates.push({ kind: 'gear', itemId: item.id });
+        }
+        for (const g of [...(snapshot?.fields?.equipmentBag?.value || []),
+            ...(snapshot?.fields?.warehouseGear?.value || []),
+            ...Object.values(snapshot?.fields?.gear?.value || {}).filter(Boolean)]) {
+            const count = Number(g.successes);
+            const displayName = Number.isSafeInteger(count) && count > 0 ?
+                String(g.name ?? '').replace(/\s*(?:\([+＋]\d+\)|[+＋]\d+)\s*$/u, '') + ' +' + count : g.name;
+            if (displayName === name && marketIconsMatch(image, g.icon)) candidates.push({ kind: 'gear', itemId: g.itemId });
+        }
+        if (cashDialog) for (const item of [...(catalog?.gachaCosmetics || []), ...(catalog?.cosmetics || [])]) {
+            if (item.name === name && marketIconsMatch(image, item.icon)) candidates.push({ kind: 'cash', key: String(item.id) });
+        }
+        const unique = [...new Map(candidates.map(target => [JSON.stringify(target), target])).values()];
+        return unique.length === 1 ? unique[0] : null;
+    }
+
+    function positionOwnershipBadge(slot, record) {
+        if (slot.querySelector('.bag-check')) { record.holder.hidden = true; return; }
+        record.holder.hidden = false;
+        if (typeof slot.getBoundingClientRect !== 'function') return;
+        const box = slot.getBoundingClientRect(), badgeBox = record.badge.getBoundingClientRect();
+        if (!box.width || !box.height || !badgeBox.width) return;
+        const marks = [...slot.querySelectorAll('.bag-count, .bag-plus, .bag-mark')]
+            .map(n => n.getBoundingClientRect()).filter(r => r.width && r.height);
+        const scale = slot.offsetWidth ? box.width / slot.offsetWidth : 1;
+        const w = badgeBox.width, h = badgeBox.height, inset = 2 * scale;
+        const candidates = [
+            { left: inset, top: box.height - h - inset },
+            { left: box.width - w - inset, top: inset },
+            { left: inset, top: inset },
+            { left: box.width - w - inset, top: box.height - h - inset }
+        ];
+        const free = candidates.find(p => !marks.some(r => box.left + p.left < r.right && box.left + p.left + w > r.left &&
+            box.top + p.top < r.bottom && box.top + p.top + h > r.top));
+        record.holder.hidden = !free;
+        if (free) {
+            const left = `${free.left / scale}px`, top = `${free.top / scale}px`;
+            if (record.badge.style.left !== left) record.badge.style.left = left;
+            if (record.badge.style.top !== top) record.badge.style.top = top;
+            if (record.badge.style.bottom !== 'auto') record.badge.style.bottom = 'auto';
+        }
+    }
+
+    function mountItemOwnershipLabels() {
+        if (typeof document.querySelectorAll !== 'function') return;
+        const slots = [...document.querySelectorAll('#bagGrid .bag-slot[data-bag-uid]')]
+            .filter(n => n.getAttribute?.('data-bag-uid') && !n.classList?.contains('worn') && !n.classList?.contains('empty'));
+        const details = [...document.querySelectorAll('.classic-gear-tooltip.compact-gear, #dialogBody .bag-detail, #dialogBody #bagTransferForm')]
+            .filter(n => typeof n.prepend === 'function');
+        const dialog = document.getElementById?.('dialogBody');
+        if (typeof dialog?.prepend === 'function' && dialog.querySelector('#warehouseCashTake, #instanceWear, #wearCashItem')) details.push(dialog);
+        for (const [slot, record] of itemOwnershipSlots) {
+            if (activeCharacterId && slots.includes(slot) && slot.isConnected && record.holder.parentElement === slot) continue;
+            record.holder.remove();
+            const ids = (slot.getAttribute('aria-describedby') || '').split(/\s+/).filter(id => id && id !== record.description.id).join(' ');
+            if (ids) slot.setAttribute('aria-describedby', ids); else slot.removeAttribute('aria-describedby');
+            itemOwnershipSlots.delete(slot);
+        }
+        for (const [root, label] of itemOwnershipDetails) {
+            if (activeCharacterId && details.includes(root) && root.isConnected && label.isConnected) continue;
+            label.remove(); itemOwnershipDetails.delete(root);
+        }
+        if (!activeCharacterId || (!slots.length && !details.length)) return;
+        if (itemOwnershipOwner !== activeCharacterId) {
+            itemOwnershipOwner = activeCharacterId; itemOwnershipView = null; itemOwnershipLoadingFor = null; itemOwnershipRevision++;
+        }
+        if (document.head && !document.getElementById?.('maple-item-ownership-style')) {
+            const style = document.createElement('style'); style.id = 'maple-item-ownership-style';
+            style.textContent = itemOwnershipCss; document.head.append(style);
+        }
+        const snapshot = itemOwnershipView;
+        for (const slot of slots) {
+            let record = itemOwnershipSlots.get(slot);
+            if (!record) {
+                const holder = document.createElement('span'); holder.dataset.mapleOwnership = 'true';
+                const badge = document.createElement('span'); badge.dataset.mapleOwnershipBadge = 'true'; badge.setAttribute('aria-hidden', 'true');
+                const description = document.createElement('span'); description.id = `maple-ownership-${++itemOwnershipLabelId}`;
+                description.className = 'mta-ownership-description'; holder.append(badge, description); slot.append(holder);
+                slot.setAttribute('aria-describedby', [slot.getAttribute('aria-describedby'), description.id].filter(Boolean).join(' '));
+                record = { holder, badge, description }; itemOwnershipSlots.set(slot, record);
+            }
+            const counts = itemOwnershipCounts(snapshot, identifyOwnershipTarget(slot, snapshot, true));
+            if (record.badge.textContent !== counts.symbol) record.badge.textContent = counts.symbol;
+            const state = counts.symbol === '倉' ? 'present' : counts.symbol === '－' ? 'absent' : 'unknown';
+            if (record.badge.dataset.state !== state) record.badge.dataset.state = state;
+            if (record.description.textContent !== counts.text) record.description.textContent = counts.text;
+            positionOwnershipBadge(slot, record);
+        }
+        for (const root of details) {
+            let label = itemOwnershipDetails.get(root);
+            if (!label) {
+                label = document.createElement('p'); label.dataset.mapleOwnershipDetail = 'true';
+                const heading = root.querySelector('.compact-gear-heading') || root.querySelector('.bag-detail-head');
+                if (typeof heading?.after === 'function') heading.after(label); else root.prepend(label);
+                itemOwnershipDetails.set(root, label);
+            }
+            const counts = itemOwnershipCounts(snapshot, identifyOwnershipTarget(root, snapshot));
+            if (label.textContent !== counts.text) label.textContent = counts.text;
+        }
+        loadItemOwnershipView();
+    }
+
     function ingest(data, sequence) {
         void observePersonalLogs(data).catch(() => {});
         observeListings(data, sequence);
@@ -1038,6 +1567,7 @@
         acceptedSequence = sequence;
         switchCharacter(c);
         character = c;
+        void observeItemSnapshot(data, sequence).catch(() => {});
         observeBossState(data, sequence);
         observeKnowledge(data, sequence);
     }
@@ -1520,6 +2050,7 @@
     }
 
     function mountMarketButtons() {
+        mountItemOwnershipLabels();
         mountListingHistory();
         if (!document.querySelectorAll) return;
         for (const tooltip of document.querySelectorAll('.classic-gear-tooltip.compact-gear, #dialogBody .bag-detail')) {
@@ -2200,6 +2731,7 @@
                 }
             }
             const sequence = ++requestSequence;
+            const itemOwner = activeCharacterId;
             const result = Reflect.apply(
                 originalFetch,
                 this,
@@ -2216,6 +2748,7 @@
                 result.then(response => {
                     try {
                         if (!response.ok) {
+                            invalidateItemSession(itemOwner, sequence);
                             return;
                         }
 
@@ -2223,9 +2756,9 @@
                             .clone()
                             .json()
                             .then(data => ingest(data, sequence))
-                            .catch(() => {});
-                    } catch {}
-                }, () => {});
+                            .catch(() => invalidateItemSession(itemOwner, sequence));
+                    } catch { invalidateItemSession(itemOwner, sequence); }
+                }, () => invalidateItemSession(itemOwner, sequence));
             }
 
             return result;
@@ -2259,6 +2792,10 @@
         if (trackedRequests.get(this)) {
             captureMarketRequest(args[0]);
             const sequence = ++requestSequence;
+            const itemOwner = activeCharacterId;
+            for (const type of ['error', 'abort', 'timeout']) {
+                this.addEventListener(type, () => invalidateItemSession(itemOwner, sequence), { once: true });
+            }
             this.addEventListener(
                 'load',
                 () => {
@@ -2267,6 +2804,7 @@
                             this.status < 200 ||
                             this.status >= 300
                         ) {
+                            invalidateItemSession(itemOwner, sequence);
                             return;
                         }
 
@@ -2276,7 +2814,7 @@
                                 : JSON.parse(this.responseText);
 
                         ingest(data, sequence);
-                    } catch {}
+                    } catch { invalidateItemSession(itemOwner, sequence); }
                 },
                 { once: true }
             );
