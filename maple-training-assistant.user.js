@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         楓葉練功分析助手
 // @namespace    local.maple.training
-// @version      2.6.0
+// @version      2.6.1
 // @description  Local inventory and warehouse badges, market tools, BOSS alerts, personal logs and reminders
 // @match        https://play.szg08.com/game/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '2.6.0';
+    const VERSION = '2.6.1';
     const HOUR_MS = 3600000;
     const UPDATE_URL = 'https://raw.githubusercontent.com/harriesshen/maple-training-assistant-releases/release/maple-training-assistant.user.js';
     const UPDATE_STORAGE_KEY = 'maple-update-check-v1';
@@ -1506,20 +1506,78 @@
         try { link.click(); } finally { link.remove(); URL.revokeObjectURL(url); }
     }
 
+    const itemFilterPanelCss = `
+        .panel[data-view="filter"] .heading { gap: 6px; flex-wrap: wrap; }
+        .filter-panel { display: flex; flex-direction: column; gap: 10px;
+            height: min(520px, calc(100dvh - 88px)); overflow: hidden; }
+        .filter-panel p { margin: 0; }
+        .filter-panel .filter-hint { color: #b9c9dc; font-size: 12px; }
+        .filter-panel .filter-status:empty { display: none; }
+        .filter-top { display: grid; gap: 8px; flex: 0 0 auto; }
+        .filter-add { display: flex; gap: 8px; align-items: end; }
+        .filter-add label { flex: 1; display: grid; gap: 4px; }
+        .filter-add button { flex: 0 0 auto; }
+        .filter-panel input { width: 100%; min-width: 0; }
+        .filter-count { color: #b9c9dc; font-size: 12px; }
+        .filter-list { flex: 1 1 260px; min-height: 64px; max-height: 280px; overflow: auto;
+            overscroll-behavior: contain; scrollbar-gutter: stable; border: 1px solid #344d63;
+            border-radius: 7px; background: #131f2c; }
+        .filter-row { display: flex; align-items: center; gap: 10px; padding: 7px 9px;
+            border-bottom: 1px solid #2b3d4e; }
+        .filter-row:last-child { border-bottom: 0; }
+        .filter-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+        .filter-row button { flex: 0 0 auto; font-size: 12px; }
+        .filter-empty { padding: 18px 10px; color: #b9c9dc; text-align: center; }
+        .filter-transfer { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 38px;
+            overflow: hidden; margin-top: auto;
+            border-top: 1px solid #344d63; padding-top: 10px; }
+        .filter-transfer-actions { display: flex; gap: 8px; flex: 0 0 auto; }
+        .filter-transfer-actions button { flex: 1; min-width: 0; }
+        .filter-import { display: grid; flex: 0 1 auto; min-height: 0; gap: 8px; padding-top: 10px; overflow: auto;
+            max-height: min(30dvh, 190px); overscroll-behavior: contain; }
+        .filter-import label { display: grid; gap: 4px; }
+        .filter-import p { color: #b9c9dc; font-size: 12px; overflow-wrap: anywhere; }
+        .filter-import-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+        @media (max-height: 600px) {
+            .filter-panel { gap: 6px; padding: 10px; }
+            .filter-top { gap: 5px; }
+            .filter-hint { display: none; }
+            .filter-panel input, .filter-panel button { padding: 4px; }
+            .filter-transfer { padding-top: 6px; }
+        }
+    `;
+
     function mountItemFilterPanel(container) {
         const owner = activeCharacterId, revision = ++itemFilterPanelRevision;
+        container.className = 'logs filter-panel';
         container.replaceChildren();
-        element('p', '依角色保存；完全同名才顯示 ★，區分大小寫並忽略前後空白。裝備請輸入格子提示的完整名稱（含強化字樣）。', container);
-        const status = element('p', null, container); status.setAttribute('role', 'status');
-        const label = element('label', '物品名稱 ', container);
+        const top = element('div', null, container); top.className = 'filter-top';
+        const hint = element('p', '完全同名的物品顯示 ★，清單按角色保存。', top); hint.className = 'filter-hint';
+        const status = element('p', null, top); status.className = 'filter-status'; status.setAttribute('role', 'status');
+        const addRow = element('div', null, top); addRow.className = 'filter-add';
+        const label = element('label', '新增物品名稱', addRow);
         const input = element('input', null, label); input.type = 'text'; input.setAttribute('type', 'text'); input.maxLength = 200;
-        const add = element('button', '新增名稱', container); add.type = 'button';
-        const list = element('div', null, container);
-        const download = element('button', '匯出清單 JSON', container); download.type = 'button';
-        const fileLabel = element('label', '匯入清單 JSON（最多 1 MiB） ', container);
+        input.placeholder = '輸入完整名稱';
+        input.title = '區分大小寫，忽略前後空白；裝備請輸入格子提示的完整名稱（含強化字樣）。';
+        const add = element('button', '新增名稱', addRow); add.type = 'button';
+        const search = element('input', null, top); search.type = 'search'; search.setAttribute('type', 'search');
+        search.setAttribute('aria-label', '搜尋清單名稱'); search.placeholder = '搜尋清單名稱…'; search.maxLength = 200;
+        const count = element('p', null, top); count.className = 'filter-count';
+        count.setAttribute('aria-label', '清單筆數'); count.setAttribute('role', 'status');
+        const list = element('div', null, container); list.className = 'filter-list';
+        list.setAttribute('role', 'list'); list.setAttribute('aria-label', '物品篩選名稱'); list.setAttribute('tabindex', '0');
+        const transfer = element('div', null, container); transfer.className = 'filter-transfer';
+        const transferActions = element('div', null, transfer); transferActions.className = 'filter-transfer-actions';
+        const download = element('button', '匯出清單 JSON', transferActions); download.type = 'button';
+        const toggle = element('button', '匯入清單 JSON', transferActions); toggle.type = 'button';
+        const imports = element('div', null, transfer); imports.className = 'filter-import'; imports.hidden = true;
+        imports.id = `maple-item-filter-import-${revision}`;
+        toggle.setAttribute('aria-controls', imports.id); toggle.setAttribute('aria-expanded', 'false');
+        const fileLabel = element('label', '選擇 JSON 檔案（最多 1 MiB）', imports);
         const file = element('input', null, fileLabel); file.type = 'file'; file.setAttribute('type', 'file'); file.accept = '.json,application/json';
-        const preview = element('p', '選取檔案後，先預覽再選擇合併或取代。', container);
-        const merge = element('button', '合併匯入', container), replace = element('button', '取代清單', container);
+        const preview = element('p', '選取檔案後，先預覽再選擇合併或取代。', imports);
+        const importActions = element('div', null, imports); importActions.className = 'filter-import-actions';
+        const merge = element('button', '合併匯入', importActions), replace = element('button', '取代清單', importActions);
         merge.type = replace.type = 'button'; merge.disabled = replace.disabled = true;
         let staged = null, fileRevision = 0;
         const current = () => { requireItemFilterOwner(owner); if (revision !== itemFilterPanelRevision) throw Error('請重新開啟清單。'); };
@@ -1530,14 +1588,29 @@
         const render = () => {
             list.replaceChildren();
             try {
+                current();
                 const names = itemFilterNames();
-                element('p', `目前 ${names.length} 個名稱`, list);
-                for (const name of names) {
-                    const row = element('div', null, list); element('span', name, row);
+                const query = (search.value || '').trim().toLocaleLowerCase('zh-TW');
+                const shown = names.filter(name => name.toLocaleLowerCase('zh-TW').includes(query));
+                count.textContent = query ? `顯示 ${shown.length} / 共 ${names.length} 個名稱` : `共 ${names.length} 個名稱`;
+                if (!shown.length) {
+                    element('p', names.length ? '沒有符合的名稱，請調整搜尋。' : '尚未加入名稱，可在上方新增或匯入清單。', list).className = 'filter-empty';
+                }
+                for (const name of shown) {
+                    const row = element('div', null, list); row.className = 'filter-row'; row.setAttribute('role', 'listitem');
+                    element('span', name, row).className = 'filter-name';
                     const remove = element('button', '刪除', row); remove.type = 'button';
                     remove.setAttribute('aria-label', `刪除 ${name}`);
                     remove.onclick = () => run(() => removeItemFilterName(name, owner));
                 }
+            } catch (error) { count.textContent = ''; status.textContent = error.message; }
+        };
+        search.oninput = search.onsearch = () => { list.scrollTop = 0; render(); };
+        toggle.onclick = () => {
+            try {
+                current(); imports.hidden = !imports.hidden;
+                toggle.setAttribute('aria-expanded', String(!imports.hidden));
+                layoutBossPopup();
             } catch (error) { status.textContent = error.message; }
         };
         add.onclick = () => run(() => {
@@ -1569,7 +1642,7 @@
                 staged = null; merge.disabled = replace.disabled = true; file.value = ''; preview.textContent = '';
             });
         }
-        add.disabled = download.disabled = file.disabled = !owner;
+        add.disabled = download.disabled = file.disabled = toggle.disabled = search.disabled = !owner;
         render();
     }
 
@@ -2594,10 +2667,14 @@
             height: positive(window.innerHeight) ? window.innerHeight : 768 };
     }
 
+    function featurePopupWidth(view = featureView) {
+        return view === 'logs' ? 760 : view === 'filter' ? 440 : 340;
+    }
+
     function layoutBossPopup() {
         if (!bossOpen) return;
         const viewport = bossViewport();
-        const width = Math.min(featureView === 'logs' ? 760 : 340, Math.max(0, viewport.width - 16));
+        const width = Math.min(featurePopupWidth(), Math.max(0, viewport.width - 16));
         const height = Math.min(bossPopup.getBoundingClientRect().height, Math.max(0, viewport.height - 16));
         const below = bossPosition.y + 44;
         const top = below + height <= viewport.height - 8 ? below :
@@ -2636,7 +2713,9 @@
         featureBack.hidden = !bossOpen || view === 'menu';
         featureHeading.textContent = { boss: 'BOSS 紀錄', logs: '個人日誌', filter: '物品篩選清單' }[view] || '功能列表';
         bossPopup.setAttribute('aria-label', featureHeading.textContent);
-        bossPopup.style.width = view === 'logs' ? '760px' : '340px';
+        bossPopup.dataset.view = view;
+        bossRoot.host.style.zIndex = bossOpen && view === 'filter' ? '2147483647' : '2147483646';
+        bossPopup.style.width = `${featurePopupWidth(view)}px`;
         if (bossOpen && view === 'logs') {
             mountPersonalLogs(featureLogPanel);
             void refreshPersonalLogs();
@@ -2734,6 +2813,7 @@
                 .logs table { width:100%; border-collapse:collapse; }
                 .logs th, .logs td { text-align:left; vertical-align:top; padding:6px;
                     border-bottom:1px solid #344357; overflow-wrap:anywhere; }
+                ${itemFilterPanelCss}
                 article { padding:10px 14px; border-top:1px solid #344357; display:flex; align-items:center; gap:12px; }
                 article div { flex:1; min-width:0; }
                 strong, small { display:block; }
