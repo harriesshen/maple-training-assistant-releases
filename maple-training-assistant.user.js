@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         楓葉練功分析助手
 // @namespace    local.maple.training
-// @version      2.5.2
+// @version      2.6.0
 // @description  Local inventory and warehouse badges, market tools, BOSS alerts, personal logs and reminders
 // @match        https://play.szg08.com/game/*
 // @run-at       document-start
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '2.5.2';
+    const VERSION = '2.6.0';
     const HOUR_MS = 3600000;
     const UPDATE_URL = 'https://raw.githubusercontent.com/harriesshen/maple-training-assistant-releases/release/maple-training-assistant.user.js';
     const UPDATE_STORAGE_KEY = 'maple-update-check-v1';
@@ -150,6 +150,9 @@
     let featureBossButton = null;
     let featureLogButton = null;
     let featureLogPanel = null;
+    let featureFilterPanel = null;
+    let featureFilterButton = null;
+    let ownershipToggle = null;
     let featureView = 'menu';
     let bossOpen = false;
     let bossPosition = null;
@@ -1349,6 +1352,20 @@
         return { bag, warehouse, symbol, text };
     }
 
+    const ITEM_OWNERSHIP_SETTING_KEY = 'maple-item-ownership-enabled-v1';
+
+    function itemOwnershipEnabled() {
+        try { return JSON.parse(localStorage.getItem(ITEM_OWNERSHIP_SETTING_KEY) || 'true') !== false; }
+        catch { return true; }
+    }
+
+    function setItemOwnershipEnabled(enabled) {
+        if (typeof enabled !== 'boolean') throw Error('倉庫標記設定必須為開啟或關閉。');
+        try { localStorage.setItem(ITEM_OWNERSHIP_SETTING_KEY, JSON.stringify(enabled)); }
+        catch { throw Error('無法保存倉庫標記設定，請確認瀏覽器允許本機儲存後重試。'); }
+        mountItemOwnershipLabels();
+    }
+
     const itemOwnershipCss = `
         #bagGrid .bag-slot { position: relative; }
         [data-maple-ownership] { position: absolute; inset: 0; pointer-events: none; }
@@ -1415,13 +1432,200 @@
         return null;
     }
 
-    function positionOwnershipBadge(slot, record) {
+    const ITEM_FILTER_PREFIX = 'maple-item-filter-v1:';
+    const ITEM_FILTER_MAX_BYTES = 1048576;
+    const itemFilterSlots = new Map();
+    let itemFilterPanelRevision = 0;
+
+    function normalizeItemFilterNames(names) {
+        if (!Array.isArray(names) || names.length > 1000 || names.some(name =>
+            typeof name !== 'string' || !name.trim() || name.trim().length > 200 || /[\u0000-\u001f\u007f]/.test(name))) {
+            throw Error('清單格式無效：最多 1000 個名稱，每個名稱限 200 字且不可包含控制字元。');
+        }
+        return [...new Set(names.map(name => name.trim()))];
+    }
+
+    function itemFilterNames() {
+        if (!activeCharacterId) return [];
+        try {
+            const raw = localStorage.getItem(ITEM_FILTER_PREFIX + activeCharacterId);
+            if (raw && raw.length > ITEM_FILTER_MAX_BYTES) throw Error('Invalid list');
+            return normalizeItemFilterNames(raw === null ? [] : JSON.parse(raw));
+        } catch { throw Error('無法讀取此角色的篩選清單，請確認本機儲存或以有效備份取代。'); }
+    }
+
+    function requireItemFilterOwner(expectedCharacterId) {
+        if (!activeCharacterId || expectedCharacterId !== activeCharacterId) throw Error('角色已變更，請重新開啟物品篩選清單。');
+    }
+
+    function saveItemFilterNames(names, expectedCharacterId) {
+        requireItemFilterOwner(expectedCharacterId);
+        const normalized = normalizeItemFilterNames(names);
+        try { localStorage.setItem(ITEM_FILTER_PREFIX + activeCharacterId, JSON.stringify(normalized)); }
+        catch { throw Error('無法保存篩選清單，請確認瀏覽器允許本機儲存後重試。'); }
+        mountItemFilterLabels();
+    }
+
+    function addItemFilterName(name, expectedCharacterId) {
+        requireItemFilterOwner(expectedCharacterId);
+        const normalized = normalizeItemFilterNames([name])[0], names = itemFilterNames();
+        if (names.includes(normalized)) return false;
+        saveItemFilterNames([...names, normalized], expectedCharacterId);
+        return true;
+    }
+
+    function removeItemFilterName(name, expectedCharacterId) {
+        requireItemFilterOwner(expectedCharacterId);
+        const names = itemFilterNames();
+        if (!names.includes(name)) return false;
+        saveItemFilterNames(names.filter(value => value !== name), expectedCharacterId);
+        return true;
+    }
+
+    function parseItemFilter(text) {
+        if (typeof text !== 'string' || text.length > ITEM_FILTER_MAX_BYTES) throw Error('匯入檔案不可超過 1 MiB。');
+        let value;
+        try { value = JSON.parse(text); } catch { throw Error('無法解析 JSON 檔案。'); }
+        if (!value || value.format !== 'maple-item-filter' || value.version !== 1) throw Error('不支援此清單格式或版本。');
+        return normalizeItemFilterNames(value.names);
+    }
+
+    function importItemFilter(text, mode, expectedCharacterId) {
+        requireItemFilterOwner(expectedCharacterId);
+        if (!['merge', 'replace'].includes(mode)) throw Error('請選擇合併或取代。');
+        const names = parseItemFilter(text);
+        saveItemFilterNames(mode === 'merge' ? [...new Set([...itemFilterNames(), ...names])] : names, expectedCharacterId);
+    }
+
+    function exportItemFilter(expectedCharacterId) {
+        requireItemFilterOwner(expectedCharacterId);
+        const content = { format: 'maple-item-filter', version: 1, names: itemFilterNames() };
+        const url = URL.createObjectURL(new Blob([JSON.stringify(content, null, 2)], { type: 'application/json' }));
+        const link = element('a', null, document.body);
+        link.href = url; link.download = 'maple-item-filter.json';
+        try { link.click(); } finally { link.remove(); URL.revokeObjectURL(url); }
+    }
+
+    function mountItemFilterPanel(container) {
+        const owner = activeCharacterId, revision = ++itemFilterPanelRevision;
+        container.replaceChildren();
+        element('p', '依角色保存；完全同名才顯示 ★，區分大小寫並忽略前後空白。裝備請輸入格子提示的完整名稱（含強化字樣）。', container);
+        const status = element('p', null, container); status.setAttribute('role', 'status');
+        const label = element('label', '物品名稱 ', container);
+        const input = element('input', null, label); input.type = 'text'; input.setAttribute('type', 'text'); input.maxLength = 200;
+        const add = element('button', '新增名稱', container); add.type = 'button';
+        const list = element('div', null, container);
+        const download = element('button', '匯出清單 JSON', container); download.type = 'button';
+        const fileLabel = element('label', '匯入清單 JSON（最多 1 MiB） ', container);
+        const file = element('input', null, fileLabel); file.type = 'file'; file.setAttribute('type', 'file'); file.accept = '.json,application/json';
+        const preview = element('p', '選取檔案後，先預覽再選擇合併或取代。', container);
+        const merge = element('button', '合併匯入', container), replace = element('button', '取代清單', container);
+        merge.type = replace.type = 'button'; merge.disabled = replace.disabled = true;
+        let staged = null, fileRevision = 0;
+        const current = () => { requireItemFilterOwner(owner); if (revision !== itemFilterPanelRevision) throw Error('請重新開啟清單。'); };
+        const run = action => {
+            try { current(); action(); status.textContent = '已保存。'; render(); }
+            catch (error) { status.textContent = error.message; }
+        };
+        const render = () => {
+            list.replaceChildren();
+            try {
+                const names = itemFilterNames();
+                element('p', `目前 ${names.length} 個名稱`, list);
+                for (const name of names) {
+                    const row = element('div', null, list); element('span', name, row);
+                    const remove = element('button', '刪除', row); remove.type = 'button';
+                    remove.setAttribute('aria-label', `刪除 ${name}`);
+                    remove.onclick = () => run(() => removeItemFilterName(name, owner));
+                }
+            } catch (error) { status.textContent = error.message; }
+        };
+        add.onclick = () => run(() => {
+            if (!addItemFilterName(input.value, owner)) throw Error('清單已有相同名稱。');
+            input.value = '';
+        });
+        download.onclick = () => run(() => exportItemFilter(owner));
+        file.onchange = async () => {
+            const selected = file.files?.[0], request = ++fileRevision;
+            staged = null; merge.disabled = replace.disabled = true; preview.textContent = '';
+            try {
+                current();
+                if (!selected) return;
+                if (selected.size > ITEM_FILTER_MAX_BYTES) throw Error('匯入檔案不可超過 1 MiB。');
+                const text = await selected.text();
+                current();
+                if (request !== fileRevision) return;
+                const names = parseItemFilter(text);
+                staged = text;
+                preview.textContent = `檔案包含 ${names.length} 個名稱：${names.slice(0, 10).join('、')}${names.length > 10 ? '…' : ''}。合併會保留現有名稱；取代會覆寫目前角色的整份清單。`;
+                merge.disabled = replace.disabled = false;
+                status.textContent = '';
+            } catch (error) { if (request === fileRevision) status.textContent = error.message; }
+        };
+        for (const [button, mode] of [[merge, 'merge'], [replace, 'replace']]) {
+            button.onclick = () => run(() => {
+                if (staged === null) throw Error('請先選取有效的清單檔案。');
+                importItemFilter(staged, mode, owner);
+                staged = null; merge.disabled = replace.disabled = true; file.value = ''; preview.textContent = '';
+            });
+        }
+        add.disabled = download.disabled = file.disabled = !owner;
+        render();
+    }
+
+    function mountItemFilterLabels() {
+        if (typeof document.querySelectorAll !== 'function') return;
+        let names;
+        try { names = new Set(itemFilterNames()); } catch { names = new Set(); }
+        const slots = [...document.querySelectorAll('#bagGrid .bag-slot[data-bag-uid], #warehouseGrid .bag-slot[data-warehouse-uid]')]
+            .filter(slot => activeCharacterId &&
+                (slot.getAttribute?.('data-bag-uid') || slot.getAttribute?.('data-warehouse-uid')) &&
+                !slot.classList?.contains('empty') && !slot.classList?.contains('worn') &&
+                names.has((slot.getAttribute('title') || '').trim()));
+        for (const [slot, record] of itemFilterSlots) {
+            if (slots.includes(slot) && slot.isConnected && record.holder.parentElement === slot) continue;
+            record.holder.remove();
+            const ids = (slot.getAttribute('aria-describedby') || '').split(/\s+/).filter(id => id && id !== record.description.id).join(' ');
+            if (ids) slot.setAttribute('aria-describedby', ids); else slot.removeAttribute('aria-describedby');
+            itemFilterSlots.delete(slot);
+        }
+        if (!slots.length) return;
+        if (document.head && !document.getElementById('maple-item-filter-style')) {
+            const style = element('style', `
+                #bagGrid .bag-slot, #warehouseGrid .bag-slot { position: relative; }
+                [data-maple-filter] { position: absolute; inset: 0; pointer-events: none; }
+                [data-maple-filter][hidden] { display: none !important; }
+                [data-maple-filter-badge] { position: absolute; left: 2px; top: 2px; width: 14px; height: 14px;
+                    display: grid; place-items: center; box-sizing: border-box; border: 1px solid #9a782d;
+                    border-radius: 4px; background: #fff3c4; color: #775000; font: 700 11px/1 sans-serif;
+                    text-shadow: none; z-index: 2; pointer-events: none; }
+                .mta-filter-description { position: absolute; width: 1px; height: 1px; overflow: hidden;
+                    clip-path: inset(50%); white-space: nowrap; pointer-events: none; }
+            `); style.id = 'maple-item-filter-style'; document.head.append(style);
+        }
+        for (const slot of slots) {
+            let record = itemFilterSlots.get(slot);
+            if (!record) {
+                const holder = element('span'); holder.dataset.mapleFilter = 'true';
+                const badge = element('span', '★', holder); badge.dataset.mapleFilterBadge = 'true'; badge.setAttribute('aria-hidden', 'true');
+                const description = element('span', '★ 已列入物品篩選清單', holder);
+                description.id = `maple-filter-${++itemOwnershipLabelId}`; description.className = 'mta-filter-description';
+                slot.append(holder);
+                slot.setAttribute('aria-describedby', [slot.getAttribute('aria-describedby'), description.id].filter(Boolean).join(' '));
+                record = { holder, badge, description }; itemFilterSlots.set(slot, record);
+            }
+            positionOwnershipBadge(slot, record, true);
+        }
+    }
+
+    function positionOwnershipBadge(slot, record, filter = false) {
         if (slot.querySelector('.bag-check')) { record.holder.hidden = true; return; }
         record.holder.hidden = false;
         if (typeof slot.getBoundingClientRect !== 'function') return;
         const box = slot.getBoundingClientRect(), badgeBox = record.badge.getBoundingClientRect();
         if (!box.width || !box.height || !badgeBox.width) return;
-        const marks = [...slot.querySelectorAll('.bag-count, .bag-plus, .bag-mark')]
+        const marks = [...slot.querySelectorAll('.bag-count, .bag-plus, .bag-mark, [data-maple-ownership-badge], [data-maple-filter-badge]')]
+            .filter(n => n !== record.badge && !n.parentElement?.hidden)
             .map(n => n.getBoundingClientRect()).filter(r => r.width && r.height);
         const scale = slot.offsetWidth ? box.width / slot.offsetWidth : 1;
         const w = badgeBox.width, h = badgeBox.height, inset = 2 * scale;
@@ -1431,6 +1635,7 @@
             { left: inset, top: inset },
             { left: box.width - w - inset, top: box.height - h - inset }
         ];
+        if (filter) candidates.unshift(candidates.splice(2, 1)[0]);
         const free = candidates.find(p => !marks.some(r => box.left + p.left < r.right && box.left + p.left + w > r.left &&
             box.top + p.top < r.bottom && box.top + p.top + h > r.top));
         record.holder.hidden = !free;
@@ -1443,9 +1648,11 @@
     }
 
     function mountItemOwnershipLabels() {
+        mountItemFilterLabels();
         if (typeof document.querySelectorAll !== 'function') return;
+        const enabled = itemOwnershipEnabled();
         const slots = [...document.querySelectorAll('#bagGrid .bag-slot[data-bag-uid]')]
-            .filter(n => n.getAttribute?.('data-bag-uid') && !n.classList?.contains('worn') && !n.classList?.contains('empty'));
+            .filter(n => enabled && n.getAttribute?.('data-bag-uid') && !n.classList?.contains('worn') && !n.classList?.contains('empty'));
         for (const [slot, record] of itemOwnershipSlots) {
             if (activeCharacterId && slots.includes(slot) && slot.isConnected && record.holder.parentElement === slot) continue;
             record.holder.remove();
@@ -2425,14 +2632,16 @@
         featureMenu.hidden = !bossOpen || view !== 'menu';
         bossList.hidden = bossNotice.hidden = !bossOpen || view !== 'boss';
         featureLogPanel.hidden = !bossOpen || view !== 'logs';
+        featureFilterPanel.hidden = !bossOpen || view !== 'filter';
         featureBack.hidden = !bossOpen || view === 'menu';
-        featureHeading.textContent = { boss: 'BOSS 紀錄', logs: '個人日誌' }[view] || '功能列表';
+        featureHeading.textContent = { boss: 'BOSS 紀錄', logs: '個人日誌', filter: '物品篩選清單' }[view] || '功能列表';
         bossPopup.setAttribute('aria-label', featureHeading.textContent);
         bossPopup.style.width = view === 'logs' ? '760px' : '340px';
         if (bossOpen && view === 'logs') {
             mountPersonalLogs(featureLogPanel);
             void refreshPersonalLogs();
         }
+        if (bossOpen && view === 'filter') mountItemFilterPanel(featureFilterPanel);
         layoutBossPopup();
     }
 
@@ -2559,7 +2768,7 @@
             featureBack.type = 'button';
             featureBack.className = 'close';
             featureBack.onclick = () => {
-                const entry = featureView === 'logs' ? featureLogButton : featureBossButton;
+                const entry = featureView === 'logs' ? featureLogButton : featureView === 'filter' ? featureFilterButton : featureBossButton;
                 setFeatureView('menu');
                 entry.focus();
             };
@@ -2576,6 +2785,20 @@
             featureLogButton = element('button', '個人日誌', featureMenu);
             featureLogButton.type = 'button';
             featureLogButton.onclick = () => { setFeatureView('logs'); featureBack.focus(); };
+            featureFilterButton = element('button', '物品篩選清單', featureMenu);
+            featureFilterButton.type = 'button';
+            featureFilterButton.onclick = () => { setFeatureView('filter'); featureBack.focus(); };
+            const ownershipLabel = element('label', '顯示倉庫標記 ', featureMenu);
+            ownershipLabel.title = '預設開啟；此瀏覽器共用設定，只控制「倉」顯示，不影響篩選 ★ 或資料保存。';
+            ownershipToggle = element('input', null, ownershipLabel); ownershipToggle.type = 'checkbox';
+            ownershipToggle.setAttribute('aria-label', '顯示倉庫標記');
+            const ownershipStatus = element('p', null, featureMenu);
+            ownershipStatus.setAttribute('role', 'status'); ownershipStatus.setAttribute('aria-label', '倉庫標記設定狀態');
+            ownershipToggle.onchange = () => {
+                try { setItemOwnershipEnabled(ownershipToggle.checked); ownershipStatus.textContent = '倉庫標記設定已保存。'; }
+                catch (error) { ownershipStatus.textContent = error.message; }
+                ownershipToggle.checked = itemOwnershipEnabled();
+            };
             updateNotice = element('p', null, featureMenu);
             updateNotice.setAttribute('role', 'status');
             updateLink = element('a', '前往更新（安裝後重新整理遊戲）', featureMenu);
@@ -2588,6 +2811,8 @@
             updateButton.onclick = () => { void checkForUpdates(); };
             featureLogPanel = element('div', null, panel);
             featureLogPanel.className = 'logs';
+            featureFilterPanel = element('div', null, panel);
+            featureFilterPanel.className = 'logs';
             const viewport = bossViewport();
             let saved = null;
             try { saved = JSON.parse(localStorage.getItem(BOSS_POSITION_KEY) || 'null'); } catch {}
@@ -2597,6 +2822,7 @@
             bindBossLauncher();
         }
         bossRoot.host.hidden = false;
+        ownershipToggle.checked = itemOwnershipEnabled();
         const rows = bossAlerts();
         const ready = rows.filter(row => row.status === 'ready' || row.status === 'spawned').length;
         const title = ready ? `功能 · ${ready}` : '功能';
